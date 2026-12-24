@@ -1,4 +1,11 @@
 # Changelog
+## 0.0.4 — E0→E3 Kaggle benchmark (null result)
+- Full 3-generation governed run completed on Kaggle T4 ×2 (`arshmicrosoft/tinyrsi-v0-e0-e3-qwen3-4b` v2)
+- E0 baseline: anchor 0.560, promo 0.745; 4-bit NF4 + FP16 + SDPA on Qwen3-4B
+- Zero generations promoted: all failed G1 (paired bootstrap CI ≤ 0); sealed audit delta = 0.0
+- Governance gate correctly blocked all unverified candidates; documented refutation
+- Experiments recorded in `experiments/e0e3_kaggle_2026-12-24.md`; roadmap Phase 1 marked complete
+
 ## 0.0.3 — Kaggle tooling
 - Project-local `kaggle` skill (`.opencode/skills/kaggle/SKILL.md`) + Kaggle MCP entry in `.opencode/opencode.json`
 - Node.js REST helpers in `tools/kaggle/`: `kaggle-api.mjs` (push/status/output/list), `poll-and-get.mjs`, `gpu-notebook.ipynb`

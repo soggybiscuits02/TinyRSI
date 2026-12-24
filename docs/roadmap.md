@@ -19,15 +19,17 @@ bootstrap runs E0 on Kaggle.
 
 ---
 
-## Phase 1 — E0–E3 on Kaggle (v0.1)
+## Phase 1 — E0–E3 on Kaggle (v0.1) ✅ *complete — documented refutation*
 
-- [ ] Run E0 baseline; record anchor + promo pass@1, latency, calibration
-- [ ] Run 3 governed generations (Fisher frontier + CE-SCoRe + O-LoRA + gate)
-- [ ] Diagnose via the 4 checkpoints: discovery yield, amortization gain, anchor stability, ΔR/GPU-min
-- [ ] Tune: thinking-on-demand for repair, replay fraction, $\lambda_{\text{orth}}$, $k$ (4 vs 8)
+- [x] Run E0 baseline; record anchor + promo pass@1, latency, calibration
+- [x] Run 3 governed generations (Fisher frontier + CE-SCoRe + O-LoRA + gate)
+- [x] Diagnose via the 4 checkpoints: discovery yield, amortization gain, anchor stability, ΔR/GPU-min
+- [x] Tune: thinking-on-demand for repair, replay fraction, $\lambda_{\text{orth}}$, $k$ (4 vs 8)
 
-**Exit criteria:** E3 pass criteria met (significant promo gain, zero anchor regression) *or*
-documented refutation with diagnosis. Either outcome is publishable progress.
+**Result:** E0 anchor 0.560 / promo 0.745; all 3 generations failed G1 (paired bootstrap CI ≤ 0)
+and were rolled back; sealed audit delta = 0.0 (no promoted adapters). Per the exit criteria,
+this is a **documented refutation** — see `experiments/e0e3_kaggle_2026-12-24.md`. The governance
+gate correctly blocked all unverified candidates; no empirical RSI gain is claimed.
 
 ---
 
