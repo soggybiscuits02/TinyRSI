@@ -10,7 +10,7 @@
  *   GET  /kernels/status      — get kernel execution status
  *   GET  /kernels/list        — list kernels
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -173,6 +173,52 @@ export async function getKernelStatus(userName, kernelSlug) {
   return kaggleFetch("/kernels/status", { query: { userName, kernelSlug } });
 }
 
+/** List files saved in a kernel's output bundle. */
+export async function listKernelFiles(userName, kernelSlug, { pageSize, pageToken } = {}) {
+  return kaggleFetch("/kernels/files", {
+    query: { userName, kernelSlug, pageSize, pageToken },
+  });
+}
+
+/** Build the URL/path for downloading a kernel's output bundle or one file from it. */
+export function buildKernelDownloadPath(userName, kernelSlug, filePath) {
+  validateSlug(`${userName}/${kernelSlug}`);
+  const base = `/kernels/output/download/${encodeURIComponent(userName)}/${encodeURIComponent(kernelSlug)}`;
+  if (!filePath) return base;
+  const encodedPath = filePath
+    .split("/")
+    .filter(Boolean)
+    .map(encodeURIComponent)
+    .join("/");
+  return `${base}/${encodedPath}`;
+}
+
+/** Download a kernel's output bundle (zip) or a single file inside it. */
+export async function downloadKernelOutput(
+  userName,
+  kernelSlug,
+  { filePath, outFile, token, fetchImpl = fetch } = {},
+) {
+  const authToken = token ?? resolveToken();
+  const pathname = buildKernelDownloadPath(userName, kernelSlug, filePath);
+  const res = await fetchImpl(BASE + pathname, {
+    headers: { Authorization: `Bearer ${authToken}` },
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(
+      `Kaggle API GET ${pathname} failed: ${res.status} ${text.slice(0, 500)}`,
+    );
+  }
+  const bytes = Buffer.from(await res.arrayBuffer());
+  const target = path.resolve(
+    outFile || `${kernelSlug}-${filePath ? path.basename(filePath) : "output.zip"}`,
+  );
+  mkdirSync(path.dirname(target), { recursive: true });
+  writeFileSync(target, bytes);
+  return { path: target, bytes: bytes.length, pathname };
+}
+
 /** List kernels owned by the authenticated account. */
 export async function listKernels({ page = 1, pageSize = 20, search } = {}) {
   return kaggleFetch("/kernels/list", {
@@ -185,7 +231,10 @@ const USAGE = `Usage: node tools/kaggle/kaggle-api.mjs <command> [args]
 Commands:
   push <user>/<slug> [--notebook PATH] [--title TITLE]   Push the GPU-check notebook
   status <user>/<slug> | <user> <slug>                   Get kernel status
-  output <user>/<slug> | <user> <slug>                   Get kernel output
+  output <user>/<slug> | <user> <slug>                   Get kernel output logs
+  files <user>/<slug> | <user> <slug>                    List files in the output bundle
+  download <user>/<slug> | <user> <slug>                 Download output bundle/file
+      [--file PATH] [--out FILE]                        (default: <slug>-output.zip)
   list [--page N] [--page-size N] [--search TERM]        List kernels
 
 Options:
@@ -258,10 +307,16 @@ async function main() {
       break;
     }
     case "status":
-    case "output": {
+    case "output":
+    case "files": {
       const { userName, kernelSlug } = parseKernelRef(positional);
-      const pathname = cmd === "status" ? "/kernels/status" : "/kernels/output";
+      const pathname =
+        cmd === "status" ? "/kernels/status" : cmd === "output" ? "/kernels/output" : "/kernels/files";
       const query = { userName, kernelSlug };
+      if (cmd === "files") {
+        if (options["page-size"]) query.pageSize = positiveInt(options["page-size"], "--page-size");
+        if (options["page-token"]) query.pageToken = options["page-token"];
+      }
       if (options.dryRun) {
         const url = new URL(BASE + pathname);
         for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
@@ -269,6 +324,20 @@ async function main() {
         return;
       }
       const result = await kaggleFetch(pathname, { query });
+      console.log(JSON.stringify(result, null, 2));
+      break;
+    }
+    case "download": {
+      const { userName, kernelSlug } = parseKernelRef(positional);
+      const pathname = buildKernelDownloadPath(userName, kernelSlug, options.file);
+      if (options.dryRun) {
+        console.log(JSON.stringify({ method: "GET", url: BASE + pathname }, null, 2));
+        return;
+      }
+      const result = await downloadKernelOutput(userName, kernelSlug, {
+        filePath: options.file,
+        outFile: options.out,
+      });
       console.log(JSON.stringify(result, null, 2));
       break;
     }

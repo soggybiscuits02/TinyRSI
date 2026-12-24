@@ -161,8 +161,10 @@ All helpers are Node.js 18+ (built-in `fetch`) and live in `tools/kaggle/`:
 | Command | Usage |
 |---|---|
 | `push <user>/<slug>` | Push `tools/kaggle/gpu-notebook.ipynb` (override with `--notebook`, `--title`) |
-| `output <user> <slug>` | Retrieve kernel output (also accepts `<user>/<slug>`) |
+| `output <user> <slug>` | Retrieve kernel output logs (also accepts `<user>/<slug>`) |
 | `status <user> <slug>` | Check kernel status (also accepts `<user>/<slug>`) |
+| `files <user> <slug>` | List files in the kernel output bundle (`--page-size`, `--page-token`) |
+| `download <user> <slug>` | Download output bundle zip or one file (`--file PATH`, `--out FILE`) |
 | `list` | List kernels (`--page`, `--page-size`, `--search`) |
 | `poll-and-get.mjs <user>/<slug>` | Poll status, then print output logs (`--json` for raw output) |
 

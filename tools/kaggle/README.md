@@ -36,6 +36,11 @@ node tools/kaggle/poll-and-get.mjs YOUR_USERNAME/gpu-check
 # Individual endpoint calls
 node tools/kaggle/kaggle-api.mjs status YOUR_USERNAME gpu-check
 node tools/kaggle/kaggle-api.mjs output YOUR_USERNAME gpu-check
+node tools/kaggle/kaggle-api.mjs files YOUR_USERNAME gpu-check
+
+# List + download output artifacts (bundle zip, or one file)
+node tools/kaggle/kaggle-api.mjs download YOUR_USERNAME gpu-check --out gpu-check-output.zip
+node tools/kaggle/kaggle-api.mjs download YOUR_USERNAME gpu-check --file logs/ledger.json --out ledger.json
 ```
 
 `push` sends `gpu-notebook.ipynb` (a valid nbformat-4 notebook JSON) as the `text` field and
@@ -47,7 +52,7 @@ with `--title "My title"`.
 
 ## Files
 
-- `kaggle-api.mjs` — REST API CLI (`push`, `status`, `output`, `list`)
+- `kaggle-api.mjs` — REST API CLI (`push`, `status`, `output`, `files`, `download`, `list`)
 - `poll-and-get.mjs` — poll kernel status until `complete`/`error`, then print output
 - `gpu-notebook.ipynb` — minimal GPU check notebook (verified to report 2× Tesla T4 on Kaggle T4 ×2)
 

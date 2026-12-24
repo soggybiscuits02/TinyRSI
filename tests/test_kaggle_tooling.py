@@ -156,6 +156,45 @@ def test_status_and_output_dry_run_parse_kernel_ref():
             )
 
 
+def test_files_and_download_dry_run():
+    proc = _node(
+        KAGGLE_DIR / "kaggle-api.mjs",
+        "files",
+        "demo-user/gpu-check",
+        "--page-size",
+        "50",
+        "--dry-run",
+        env=_clean_env(),
+    )
+    assert proc.returncode == 0, proc.stderr
+    req = json.loads(proc.stdout)
+    assert req["url"].endswith("/kernels/files?userName=demo-user&kernelSlug=gpu-check&pageSize=50")
+
+    proc = _node(
+        KAGGLE_DIR / "kaggle-api.mjs",
+        "download",
+        "demo-user/gpu-check",
+        "--dry-run",
+        env=_clean_env(),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["url"].endswith("/kernels/output/download/demo-user/gpu-check")
+
+    proc = _node(
+        KAGGLE_DIR / "kaggle-api.mjs",
+        "download",
+        "demo-user/gpu-check",
+        "--file",
+        "logs/ledger.json",
+        "--dry-run",
+        env=_clean_env(),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["url"].endswith(
+        "/kernels/output/download/demo-user/gpu-check/logs/ledger.json"
+    )
+
+
 def test_poll_dry_run_resolves_ref_and_limits():
     proc = _node(
         KAGGLE_DIR / "poll-and-get.mjs",
