@@ -56,12 +56,17 @@ Do **not** use `device_map="auto"` sharding for a 4B model — it adds overhead 
 ## 3. Notebook Setup
 
 1. Create a new Kaggle Notebook → **Settings: Accelerator = GPU T4 ×2 (or P100), Internet = On**.
-2. Open `notebooks/kaggle_v0_bootstrap.py` and run cells in order:
-   - **Cell 1:** Environment setup + hardware verification (prints GPU names, VRAM, CC).
-   - **Cell 2:** 4-tier splits (MBPP sanitized) + sandboxed oracle.
-   - **Cell 3:** 4-bit base kernel + O-LoRA trainer.
-   - **Cell 4:** Core operators (Fisher frontier, CE-SCoRe, O-LoRA, UCB controller).
-   - **Cell 5:** E0 baseline + governed loop (generations 1–3) → `ledger.json`.
+2. Open `notebooks/kaggle_v0_bootstrap.ipynb` (or push it with `tools/kaggle/kaggle-api.mjs`)
+   and run cells in order:
+   - **Cell 1:** dependency install.
+   - **Cell 2:** hardware verification, pinned config, run workspace.
+   - **Cell 3:** 4-tier splits (MBPP sanitized, hashed manifest) + subprocess oracle.
+   - **Cell 4:** 4-bit base kernel load.
+   - **Cell 5:** core operators (prompts, generation, frontier, CE-SCoRe, O-LoRA, UCB, bootstrap).
+   - **Cell 6:** E0 frozen baseline on `anchor` + promo batch 0.
+   - **Cell 7:** governed loop (generations 1–3, fresh promo gate batches, sealed audit) → `ledger.json`.
+   - **Cell 8:** summary and artifact listing.
+   With `RUN_GENERATIONS = 0`, cells 1–6 run E0 only.
 3. Paste back E0 + `ledger.json` — the four checkpoints in `docs/benchmarks.md` §5 diagnose the bottleneck.
 
 ---
@@ -143,6 +148,7 @@ accept the `KGAT_...` token non-interactively via `mcp-remote`.
 
 Do not maintain a second copy of Cells 1–5 in markdown. The runnable source is:
 
-`notebooks/kaggle_v0_bootstrap.py`
+`notebooks/kaggle_v0_bootstrap.py` (canonical `# %%` source) and the generated
+`notebooks/kaggle_v0_bootstrap.ipynb` (regenerate with `python scripts/build_kaggle_notebook.py`).
 
 Importable cores (tested without GPU): oracle, splits, Fisher/UCB, host gate.

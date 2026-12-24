@@ -178,8 +178,10 @@ pytest -q
 ## Kaggle v0 Bootstrap
 
 Create a Kaggle Notebook with **Accelerator: GPU T4 ×2 (or P100)** and **Internet: On**, then run
-[`notebooks/kaggle_v0_bootstrap.py`](notebooks/kaggle_v0_bootstrap.py) cell-by-cell (or open the
-`.ipynb` equivalent). It implements E0 → E3 in the highest-leverage verifiable domain —
+[`notebooks/kaggle_v0_bootstrap.ipynb`](notebooks/kaggle_v0_bootstrap.ipynb) cell-by-cell.
+[`notebooks/kaggle_v0_bootstrap.py`](notebooks/kaggle_v0_bootstrap.py) is the canonical `# %%`
+source; regenerate the notebook with `python scripts/build_kaggle_notebook.py`. It implements E0 → E3
+in the highest-leverage verifiable domain —
 **Algorithmic Python Synthesis & Repair**, anchored on MBPP (sanitized) with strict 4-tier zero-leakage splits:
 
 | Split | Visibility | Purpose |
