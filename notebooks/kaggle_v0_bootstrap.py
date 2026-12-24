@@ -20,17 +20,20 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 
 def _install_dependencies():
+    """Install only what's missing on the Kaggle image.
+
+    Kaggle images already ship working transformers/peft/bitsandbytes/accelerate/
+    datasets/safetensors at versions we tested (E0 baseline). We only add evalplus
+    (not pre-installed) and pin protobuf>=6.31.1 to fix a gencode/runtime mismatch
+    with the image's tensorflow (Detected incompatible Protobuf Gencode/Runtime versions).
+    We intentionally do NOT use -U to avoid churning already-working packages.
+    """
     pkgs = [
-        "transformers>=4.51.0,<5",
-        "peft>=0.14.0,<1",
-        "bitsandbytes>=0.45.0",
-        "accelerate>=1.3.0",
-        "datasets>=3.2.0",
-        "safetensors>=0.4.0",
         "evalplus>=0.1.0",  # latest available: 0.3.1
+        "protobuf>=6.31.1",  # fix protobuf gencode 6.31.1 vs runtime 5.29.6 mismatch
     ]
     try:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-U", *pkgs])
+        subprocess.check_call([sys.executable, "-m", "pip", "install", *pkgs])
     except subprocess.CalledProcessError as e:
         print(f"PIP INSTALL FAILED: {e}")
         raise
