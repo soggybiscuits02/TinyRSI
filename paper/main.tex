@@ -1,0 +1,246 @@
+% TinyRSI — Litepaper
+% Compile: pdflatex main.tex && bibtex main && pdflatex main.tex && pdflatex main.tex
+% Or simply: make
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{geometry}
+\geometry{margin=2.5cm}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{natbib}
+\usepackage{enumitem}
+\usepackage{titlesec}
+
+\hypersetup{colorlinks=true, linkcolor=blue, citecolor=blue, urlcolor=blue}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{assumption}{Assumption}
+
+\title{\textbf{TinyRSI: A Governed Compounding Intelligence Ratchet\\ for Recursive Self-Improvement at 3--4B Scale}}
+\author{TinyRSI Contributors}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We present TinyRSI, a governed research programme for recursive self-improvement (RSI) at 3--4B
+parameter scale. Rather than pursuing unconstrained ``flawless'' self-evolution in a single
+checkpoint---which the literature shows is undermined by weak self-verifiers, catastrophic
+forgetting, and self-training collapse---TinyRSI builds a \emph{Compounding Intelligence Ratchet}:
+expensive test-time search is amortized into cheap weights, new skills factorize into a composable
+adapter archive, and a compute-aware meta-controller learns which improvement operation to run next
+under a fixed budget. Every promotion is decided by an independent deterministic oracle and a
+sealed gate, never by the model itself. We formalize four mechanisms---ARDIV differential
+verification, orthogonal skill-subspace factorization (O-LoRA), Fisher-frontier task selection with
+counterexample-guided repair (CE-SCoRe), and a two-level UCB meta-controller---as falsifiable
+propositions with explicit ablation tests, and specify a staged E0--E8 experiment matrix with
+compute-matched baselines and paired statistical gates. The contribution is deliberately narrow:
+\emph{at 3--4B scale and fixed compute, can a learned controller choose improvement operations
+well enough to beat the best fixed schedules on fresh tasks without unacceptable regressions?}
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{Introduction}
+
+Recursive self-improvement (RSI)---a system that improves the mechanisms that generate future
+improvements---remains one of the most consequential open problems in AI. Recent work demonstrates
+components at larger scales: context self-evolution at 4B~\cite{lse2026}, autonomous verifiable
+task discovery at 3B~\cite{absolutezero2025}, self-editing policies~\cite{seal2025}, and
+model-authored weight edits at 27B~\cite{selfwrite2026}. Yet meta-analyses of verifiable
+self-improvement find positive average gains with prediction intervals that still include
+regressions, and no clear acceleration from additional rounds alone.
+
+TinyRSI asks what RSI can mean at 3--4B scale, where three hard limits bind:
+
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Weak-verifier ceiling.} Small models cannot reliably grade their own reasoning;
+self-rewarding methods were demonstrated at 70B~\cite{selfrewarding2024}, and weak self-verifiers
+systematically misjudge corrections~\cite{smallverifiers2024}.
+\item \textbf{Capacity \& autophagy wall.} Monolithic weight updates overwrite prior skills;
+training purely on self-generated data collapses tail diversity~\cite{mad2023,curse2023}.
+\item \textbf{Self-play plateau.} Unconstrained task generation wastes compute on trivial
+($p\approx 1$) or impossible ($p\approx 0$) tasks with near-zero learning signal.
+\end{enumerate}
+
+Our answer is a governed ratchet, not a magic loop. This paper specifies the architecture
+(Section~\ref{sec:arch}), the mathematics (Section~\ref{sec:maths}), six propositions with proof
+sketches and falsification tests (Section~\ref{sec:proofs}), the benchmark and reporting standards
+(Section~\ref{sec:bench}), and the staged experiment matrix (Section~\ref{sec:exp}).
+
+%=====================================================================
+\section{Architecture}
+\label{sec:arch}
+
+TinyRSI separates three planes. \textbf{Plane 3 (Governance)} holds the deterministic oracle,
+four-tier evaluation splits, anchor suite, promotion gate, and provenance ledger---immutable to
+the model. \textbf{Plane 1 (Model Runtime)} holds the frozen 4B base $\theta_0$, a versioned
+skill-adapter archive, harness state $H_g$, and a budgeted inference engine. \textbf{Plane 2
+(Evolution Engine)} executes governed operators: frontier discovery, search-and-repair,
+orthogonal training, context evolution, RLVR arms, and consolidation/stop.
+
+Per generation $g$, five objects are tracked separately: weights/adapters $\theta_g$,
+context/harness $H_g$, learning experiences $\mathcal{E}_g$ with provenance, improvement policy
+$\pi_g$, and the independent evaluator $V_{\text{sealed}}$. The model may propose edits to the
+first four; it can never read, edit, or override the fifth. Each generation executes exactly one
+operator (single-variable intervention), evaluates the candidate on a fresh promotion batch plus
+the anchor suite, and promotes or rolls back atomically. Full module maps and data-flow diagrams
+are in the repository documentation (\texttt{docs/architecture.md}).
+
+%=====================================================================
+\section{Mathematics}
+\label{sec:maths}
+
+\subsection{Objective}
+At generation $g$ the controller selects $a_g \sim \pi_g(\cdot \mid s_g)$ to maximize verified
+generalization gain per unit compute:
+\begin{equation}
+\max_{\pi_g, a_g, \Delta}\;
+\frac{R(\theta_g{+}\Delta\theta_g, H_g{+}\Delta H_g; D_{\text{promo}}) - R(\theta_g, H_g; D_{\text{promo}})}{C_g}
+\end{equation}
+subject to anchor non-regression $R_j(\text{cand}; D_{\text{anchor}}) \ge R_j(\text{parent}; D_{\text{anchor}}) - \epsilon_j$,
+a diversity floor, a synthetic-data cap $\rho_{\max} \le 0.7$, and an external-anchor floor of
+$0.3$. Comparisons use score-vs-GPU-hours curves at matched total compute $C_g$.
+
+\subsection{Fisher frontier}
+For binary verifiable rewards, reward variance (Fisher signal) is $p(1-p)$, maximized at
+$p=\tfrac12$. With $K$ rollouts, utility is
+$U(x) = \hat p(x)(1-\hat p(x))\,(1-\text{sim}(x,\mathcal{E}_{\text{archive}}))$,
+and verified successes are weighted $w(x)=1+4\hat p(x)(1-\hat p(x))$.
+Clusters crossing $\hat p > 0.85$ are compositionally mutated to stay on the $p\approx 0.5$ ridge.
+
+\subsection{ARDIV differential verification}
+Each task maintains a naive reference $f_{\text{ref}}$ (brute force) and candidate $f_{\text{fast}}$,
+compared over 100+ fuzzed inputs. Any $x^*$ with $f_{\text{ref}}(x^*) \ne f_{\text{fast}}(x^*)$
+is a deterministic counterexample---a zero-hallucination failure signal. Anchoring $f_{\text{ref}}$
+to human-written tests and requiring an untouched promotion gate blocks common-mode self-deception.
+
+\subsection{CE-SCoRe repair}
+Failed rollouts $(x, y_{\text{fail}}, \text{err})$ with counterexample $x^*$ are repaired
+on-policy: $y_{\text{fix}} \sim \pi_\theta(\cdot \mid x, y_{\text{fail}}, \text{err}, x^*)$,
+accepted iff the oracle passes. Accepted repairs yield both an amortized solution
+$(x \to y_{\text{fix}})$ and a self-correction trace
+$(x, y_{\text{fail}}, \text{err} \to y_{\text{fix}})$.
+
+\subsection{O-LoRA orthogonal factorization}
+With frozen base $\theta_0$ and skill adapters $\Delta W_i = B_i A_i$:
+\begin{equation}
+\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{task}}(A_k,B_k) + \lambda_{\text{orth}}\sum_{i<k}\|A_i^\top A_k\|_F^2,
+\qquad
+\theta_{\text{eff}} = \theta_0 + \sum_{i\in\text{TopK}}\alpha_i \Delta W_i.
+\end{equation}
+Rank-8 adapters ($\sim$15--25\,MB) archive 50+ skills at 4B VRAM cost.
+
+\subsection{Meta-controller}
+A UCB bandit over operators observes
+$s_g = [\text{pass@1}, \text{pass@k gap}, \text{frontier density}, \text{adapter count}, \text{anchor drift}]$
+and selects $a_g = \arg\max_a [\hat\mu_a + c\sqrt{\log(t{+}1)/n_a}]$ with reward
+$r = \Delta R_{\text{promo}}/C_g$. Bounded harness synthesis (Level 2) mutates prompt/search
+configs---never the evaluator---promoted only on matched-token wins.
+
+%=====================================================================
+\section{Propositions \& Falsification Tests}
+\label{sec:proofs}
+
+\begin{proposition}[Fisher frontier optimality]
+Under i.i.d.\ Bernoulli rewards, per-rollout gradient signal is maximized at $p=\tfrac12$ and
+vanishes at the boundaries. \emph{Falsification:} Fisher-filtered vs.\ uniform training at matched
+GPU-minutes on \texttt{promo\_gate}.
+\end{proposition}
+
+\begin{proposition}[Orthogonal interference reduction]
+Exact $A$-space orthogonality zeroes first-order interference between skills; the soft penalty
+bounds residual interference via Cauchy--Schwarz. \emph{Falsification:} 10-skill sequential
+retention $>95\%$ for O-LoRA vs.\ sequential QLoRA.
+\end{proposition}
+
+\begin{proposition}[ARDIV soundness]
+If $f_{\text{ref}}$ is correct and independent, any mismatch $x^*$ certifies $f_{\text{fast}}$
+incorrect---no learned judge required. \emph{Falsification:} ARDIV vs.\ majority vote and 4B
+self-critique on unseen tasks.
+\end{proposition}
+
+\begin{proposition}[Anchor bound]
+With $\ge 30\%$ verified replay and $\lambda_{\text{orth}}>0$, anchor drift is bounded and
+gateable at $\epsilon_{\text{anchor}}=0.04$. \emph{Falsification:} drift ablation over
+(replay $\times$ $\lambda_{\text{orth}}$).
+\end{proposition}
+
+\begin{proposition}[UCB regret]
+Under stationary sub-Gaussian operator rewards, UCB achieves $O(\sqrt{T\log T})$ regret vs.\
+the best fixed schedule. Non-stationarity is acknowledged; the claim justifies UCB as a default.
+\emph{Falsification:} learned vs.\ best-fixed vs.\ random at equal GPU-hours.
+\end{proposition}
+
+\begin{proposition}[Gate soundness]
+Paired-CI promotion + anchor non-regression + diversity/synthetic caps + fresh gate batches +
+immutable evaluator jointly control false promotion, forgetting, collapse, and hacking.
+\emph{Falsification:} sealed-final replication audit of promoted gains.
+\end{proposition}
+
+All propositions are conditional and refutable; none claims ``flawless'' unbounded improvement.
+Full assumption lists and proof sketches are in \texttt{docs/proofs.md}.
+
+%=====================================================================
+\section{Benchmarks \& Reporting}
+\label{sec:bench}
+
+Primary domain: algorithmic Python (MBPP sanitized, 4-tier splits; EvalPlus/HumanEval robustness),
+verified by sandboxed execution. Secondary: competition math (GSM8K, MATH) with exact/SymPy
+verification. A fixed anchor suite gates every candidate. Metrics include greedy pass@1, pass@$k$,
+paired $\Delta R_{\text{promo}}$ with bootstrap CIs, anchor drift, $\Delta R/C$, score-vs-GPU-hours
+AUC (primary comparison), discovery yield, task validity, diversity, synthetic ratio, and scorer
+calibration (ECE). Reporting requires compute-matched baselines, multi-seed finalists, regression
+disclosure, and publication of negative results. Leakage is controlled by fresh rotating promotion
+batches (one query per candidate) and a sealed final set opened exactly once.
+
+%=====================================================================
+\section{Experiment Matrix}
+\label{sec:exp}
+
+Strict single-variable escalation; each stage must beat the previous at matched total compute:
+\textbf{E0} frozen baseline; \textbf{E1} inference-only (beam/THROW/LSE at matched tokens);
+\textbf{E2} grounded task discovery (validity $>85\%$, pass rate 20--80\%);
+\textbf{E3} verified self-training + ratchet (v0 core; significant promo gain, zero anchor regression);
+\textbf{E4} meta-controller vs.\ fixed/random schedules (core contribution);
+\textbf{E5} isolated RLVR arms (GRPO/Dr.~GRPO/DAPO/GSPO, $\ge 3$ seeds);
+\textbf{E6} triadic modular archive vs.\ monolithic overwrite (10+ generations);
+\textbf{E7} frontier branches (SEAL, LESS/dshap, bounded 4B SELFWRITE port);
+\textbf{E8} cross-family transfer (SmolLM3-3B / Gemma-3-4B).
+The Kaggle v0 bootstrap implements E0--E3 on T4$\times$2/P100 hardware (FP16 + SDPA, 4-bit NF4,
+atomic per-generation checkpoints).
+
+%=====================================================================
+\section{Limitations}
+
+TinyRSI's claims are bounded by its evidence base. Absolute Zero's 3B gains plateaued early;
+SELFWRITE's weight-editing results are at 27B; self-rewarding was demonstrated at 70B. Our
+propositions are proof \emph{sketches} under stated assumptions, not theorems. The UCB stationarity
+assumption is violated by design (the system changes); the controller claim is therefore empirical.
+ARDIV's soundness collapses if reference and candidate share bugs---mitigated, not eliminated, by
+anchoring and the sealed gate. Finally, this is a focused literature synthesis, not an exhaustive
+systematic review. The programme's value lies in making each of these limits testable.
+
+%=====================================================================
+\section{Conclusion}
+
+TinyRSI reframes small-scale RSI as a governed ratchet: amortize search into weights, grow via
+adapters, and learn which improvement to attempt next---with an independent gate deciding what
+counts as better. The next step is empirical: run E0--E3 on Kaggle, read the ledger, and let the
+falsification tests decide which mechanisms survive.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

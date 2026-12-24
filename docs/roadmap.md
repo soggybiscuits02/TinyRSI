@@ -1,0 +1,86 @@
+# TinyRSI Roadmap
+
+> Phased plan from repo skeleton to cross-family transfer. Each phase has explicit entry/exit
+> criteria — no phase starts until the previous phase's gate passes.
+
+---
+
+## Phase 0 — Foundation (v0 skeleton) ✅ *this commit*
+
+- [x] Repository skeleton: configs, `src/tinyrsi/` module map, scripts, tests
+- [x] Documentation: architecture, mathematics, proofs, benchmarks, experiments, governance,
+      literature map, Kaggle guide, roadmap
+- [x] LaTeX litepaper (`paper/main.tex` + `references.bib`)
+- [x] Kaggle v0 bootstrap (`notebooks/kaggle_v0_bootstrap.py`)
+- [x] License (Apache-2.0), README, pyproject, CI-ready test stubs
+
+**Exit criteria:** Repo imports cleanly (`pip install -e ".[dev]"`, `pytest -q` passes);
+bootstrap runs E0 on Kaggle.
+
+---
+
+## Phase 1 — E0–E3 on Kaggle (v0.1)
+
+- [ ] Run E0 baseline; record anchor + promo pass@1, latency, calibration
+- [ ] Run 3 governed generations (Fisher frontier + CE-SCoRe + O-LoRA + gate)
+- [ ] Diagnose via the 4 checkpoints: discovery yield, amortization gain, anchor stability, ΔR/GPU-min
+- [ ] Tune: thinking-on-demand for repair, replay fraction, $\lambda_{\text{orth}}$, $k$ (4 vs 8)
+
+**Exit criteria:** E3 pass criteria met (significant promo gain, zero anchor regression) *or*
+documented refutation with diagnosis. Either outcome is publishable progress.
+
+---
+
+## Phase 2 — ARDIV + Multi-Adapter Routing (v0.2)
+
+- [ ] ARDIV brute-force differential task evolution (reference solver + fuzzing + invariants)
+- [ ] Dynamic multi-adapter subspace routing (top-$m$ composition at inference)
+- [ ] Falsification tests for P2/P3 (O-LoRA retention; ARDIV vs. self-critique)
+
+**Exit criteria:** ARDIV beats self-critique/majority-vote on unseen promo tasks, or is refuted and removed.
+
+---
+
+## Phase 3 — E4 Meta-Controller Benchmark (v0.3)
+
+- [ ] Implement contextual bandit (LinUCB over $s_g$); operator attribution (LESS/dshap-inspired)
+- [ ] Benchmark learned vs. best-fixed vs. random at equal GPU-hours, multiple domains
+- [ ] Recursion check: does $\pi_{g+1}$ choose better interventions than $\pi_g$?
+
+**Exit criteria:** Learned controller beats best fixed schedule on fresh task families (core contribution),
+or the negative result is reported with full curves.
+
+---
+
+## Phase 4 — E5 RLVR Arms + E6 Triadic Archive (v1.0)
+
+- [ ] Isolated GRPO / Dr. GRPO / DAPO / GSPO arms, ≥3 seeds each
+- [ ] Proposer/Solver/Critic adapter triad; DGM-style archive branching + consolidation
+- [ ] 10+ generation monolithic-vs-modular comparison
+
+**Exit criteria:** Best RLVR arm identified with multi-seed CIs; modular archive delays plateau vs. monolithic.
+
+---
+
+## Phase 5 — E7 Frontier Branches + E8 Transfer (v1.1, research)
+
+- [ ] SEAL-style nested edits; LESS/dshap attribution filtering; bounded 4B SELFWRITE port
+- [ ] Cross-family transfer: SmolLM3-3B / Gemma-3-4B at matched budget
+- [ ] Full litepaper → conference paper (NeurIPS/ICLR workshop → main track)
+
+**Exit criteria:** Each branch reported as a separate ablation with its own falsification test.
+
+---
+
+## Decision Gates
+
+| Gate | Question | If NO → |
+|------|----------|---------|
+| G-E3 | Does verified self-training beat unfiltered SFT? | Fix verification/replay before any RL |
+| G-E4 | Does the learned controller beat fixed schedules? | Publish negative result; simplify to best fixed policy |
+| G-E5 | Does any RLVR arm beat E3/E4 multi-seed? | Drop RLVR; invest in search/distillation |
+| G-E6 | Does modular archive beat monolithic over 10+ gens? | Revert to single-adapter O-LoRA |
+| G-E8 | Do gains transfer across model families? | Scope claims to the tested family |
+
+> **Governing rule:** a system that keeps changing is not a system that keeps getting better.
+> Every gate above exists to tell the difference.
