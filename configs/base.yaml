@@ -1,0 +1,61 @@
+# TinyRSI v0 base configuration — Kaggle T4x2 / P100 safe.
+# Hardware: FP16 + SDPA only (sm_75/sm_60: no BF16, no FlashAttention-2).
+
+base_model: "Qwen/Qwen3-4B"
+# Alternatives: "Qwen/Qwen2.5-Coder-3B-Instruct" (faster code iteration),
+#               "HuggingFaceTB/SmolLM3-3B", "google/gemma-3-4b-it"
+
+quantization:
+  load_in_4bit: true
+  quant_type: "nf4"
+  compute_dtype: "float16"
+  double_quant: true
+
+attention: "sdpa"
+device: "cuda:0"
+
+state_root: "/kaggle/working/tinyrsi_state"  # local dev: "./tinyrsi_state"
+
+splits:
+  dataset: "mbpp"
+  config: "sanitized"
+  seed: 42
+  promo_batch_size: 60
+  anchor_size: 25
+
+generation:
+  max_new_tokens: 512
+  repair_max_new_tokens: 640
+  batch_size: 8
+  k_rollouts: 4          # UCB may select k=8 arm
+  temperature_solve: 0.7
+  temperature_repair: 0.6
+  generations: 3
+
+training:
+  method: "olora"        # orthogonal LoRA (Breakthrough 2)
+  lora_r: 8
+  lora_alpha: 16
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+  epochs: 2
+  lr: 1.5e-4
+  lam_orth: 0.05
+  grad_accum: 4
+  replay_fraction: 0.45  # >= 0.30 mandatory (governance G5)
+  max_seq_len: 1536
+
+gate:
+  epsilon_anchor: 0.04
+  require_ci_positive: true
+  diversity_floor: 0.0   # tracked; threshold tuned after E0
+  synthetic_cap: 0.7
+
+controller:
+  type: "ucb"
+  c: 0.5
+  actions: ["FISHER_REPAIR_OLORA", "DEEP_K8_REPAIR_OLORA"]
+  reject_reward_per_min: -0.005
+
+oracle:
+  timeout_s: 3.0
+  isolation: "subprocess"  # never in-process exec on untrusted code

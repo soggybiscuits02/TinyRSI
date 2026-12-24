@@ -1,0 +1,6 @@
+# Domain: Algorithmic Python (v0 primary)
+domain: code
+dataset: mbpp
+config: sanitized
+verification: sandboxed_unit_tests
+timeout_s: 3.0

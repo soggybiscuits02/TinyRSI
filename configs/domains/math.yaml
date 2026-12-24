@@ -1,0 +1,4 @@
+# Domain: Competition Math (E4+ secondary)
+domain: math
+datasets: [gsm8k, math]
+verification: exact_match_sympy

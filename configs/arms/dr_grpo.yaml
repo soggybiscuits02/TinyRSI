@@ -1,0 +1,3 @@
+# RLVR arm: Dr. GRPO (length-bias control)
+arm: dr_grpo
+seeds: [0, 1, 2]

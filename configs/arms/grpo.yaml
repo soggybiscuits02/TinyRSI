@@ -1,0 +1,3 @@
+# RLVR arm: GRPO (E5 baseline) — isolated, never merged with other arms
+arm: grpo
+seeds: [0, 1, 2]

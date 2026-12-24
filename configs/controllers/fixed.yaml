@@ -1,0 +1,3 @@
+# Meta-controller: fixed round-robin (E4 baseline)
+controller: fixed
+schedule: round_robin

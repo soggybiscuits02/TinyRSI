@@ -1,0 +1,4 @@
+# Meta-controller: UCB bandit (E4)
+controller: ucb
+c: 0.5
+actions: [CONTEXT_EDIT, TASK_GEN, SEARCH_DISTILL, SFT_REPLAY, VST_DPO, RLVR_ARM, STOP]
