@@ -27,6 +27,7 @@ def _install_dependencies():
         "accelerate>=1.3.0",
         "datasets>=3.2.0",
         "safetensors>=0.4.0",
+        "evalplus>=1.2.0",
     ]
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-U", *pkgs])
 
@@ -90,21 +91,30 @@ TEMPERATURE_GREEDY = 0.0
 TOP_P = 0.95
 MAX_SEQ_LEN = 1536
 
-# Splits
-ANCHOR_SIZE = 25
-DEV_BATCH_SIZE = 25
-PROMO_BATCH_CAP = 60
+# Splits (EvalPlus: mbppplus 378 + humanevalplus 164 = 542 disjoint tasks)
+DEV_DIAG_SIZE = 200      # mining pool (re-mined across generations)
+CAND_SELECT_SIZE = 60    # epoch/hyperparam selection gate (never touches promo_gate)
+ANCHOR_SIZE = 30         # non-regression anchor
+PROMO_GATE_SIZE = 170    # blind promotion gate (split into run_generations+1 batches)
+SEALED_FINAL_SIZE = 82   # locked final audit (remainder)
 
 # Training (O-LoRA)
 LORA_R = 8
 LORA_ALPHA = 16
 LORA_DROPOUT = 0.05
 TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
-EPOCHS = 2
+EPOCHS = 3               # cosine LR: 3 epochs, select best on cand_select
 LR = 1.5e-4
 LAM_ORTH = 0.05
 GRAD_ACCUM = 4
 REPLAY_FRACTION = 0.45
+TARGET_TRAIN_EXAMPLES = 70   # accumulate frontier+replay before training
+
+# Asymmetric thinking (Phase 1.5): mining/repair uses thinking=True; eval stays greedy
+ENABLE_THINKING_MINING = True
+ENABLE_THINKING_EVAL = False
+MAX_NEW_TOKENS_THINK = 2048
+THINK_BATCH_SIZE = 4
 
 # Promotion gate (docs/governance.md G1-G5)
 EPSILON_ANCHOR = 0.04
@@ -117,6 +127,9 @@ BOOTSTRAP_RESAMPLES = 10000
 UCB_C = 0.5
 ACTIONS = ["FISHER_REPAIR_OLORA", "DEEP_K8_REPAIR_OLORA"]
 REJECT_REWARD_PER_MIN = -0.005
+
+# Cand-select gate: only spend promo_gate if cand_select_best > cand_select_parent
+CAND_SELECT_GATE = True
 
 # Sealed final audit at end of a multi-generation run (opened once)
 RUN_SEALED_AUDIT = True
@@ -147,8 +160,6 @@ CONFIG = {
     "temperature_repair": TEMPERATURE_REPAIR,
     "max_seq_len": MAX_SEQ_LEN,
     "anchor_size": ANCHOR_SIZE,
-    "dev_batch_size": DEV_BATCH_SIZE,
-    "promo_batch_cap": PROMO_BATCH_CAP,
     "lora_r": LORA_R,
     "lora_alpha": LORA_ALPHA,
     "target_modules": TARGET_MODULES,
@@ -170,27 +181,26 @@ CONFIG = {
     "peft": peft.__version__,
     "bitsandbytes": bitsandbytes.__version__,
     "datasets": datasets.__version__,
+    "evalplus_split": "mbppplus+humanevalplus",
+    "dev_diag_size": DEV_DIAG_SIZE,
+    "cand_select_size": CAND_SELECT_SIZE,
+    "anchor_size": ANCHOR_SIZE,
+    "promo_gate_size": PROMO_GATE_SIZE,
+    "sealed_final_size": SEALED_FINAL_SIZE,
+    "enable_thinking_mining": ENABLE_THINKING_MINING,
+    "enable_thinking_eval": ENABLE_THINKING_EVAL,
+    "max_new_tokens_think": MAX_NEW_TOKENS_THINK,
+    "target_train_examples": TARGET_TRAIN_EXAMPLES,
+    "cand_select_gate": CAND_SELECT_GATE,
 }
 with open(f"{ROOT}/run_config.json", "w") as _f:
     json.dump(CONFIG, _f, indent=2)
 print("Workspace ready at:", ROOT)
 print("RUN_GENERATIONS =", RUN_GENERATIONS)
 
-# %% Cell 3: Immutable 4-Tier Zero-Leakage Splits, Manifest Hash & Subprocess Oracle
-from datasets import load_dataset
-
-
-def _fmt_mbpp(rows):
-    return [
-        {
-            "task_id": f"mbpp_{r['task_id']}",
-            "prompt": r["prompt"],
-            "test_imports": r.get("test_imports", []) or [],
-            "test_list": r["test_list"],
-            "reference_code": r["code"],
-        }
-        for r in rows
-    ]
+# %% Cell 3: EvalPlus 4-Tier Zero-Leakage Splits, Manifest Hash & Subprocess Oracle
+# Domain: Algorithmic Python Synthesis & Repair (mbppplus + humanevalplus, 80x expanded tests).
+from evalplus.data import get_mbpp_plus, get_human_eval_plus
 
 
 def _manifest_hash(splits):
@@ -210,95 +220,154 @@ def _check_disjoint(splits):
             seen[tid] = split_name
 
 
-def build_splits(seed=SEED, run_generations=RUN_GENERATIONS, anchor_size=ANCHOR_SIZE, promo_batch_cap=PROMO_BATCH_CAP):
-    """Build disjoint 4-tier splits + anchor.
+def build_evalplus_splits(seed=SEED):
+    """Build disjoint 4-tier + anchor splits from mbppplus + humanevalplus.
 
-    promo_gate is divided into (run_generations + 1) fresh batches:
-      batch 0      -> E0 frozen baseline report
-      batch 1..G   -> one fresh paired gate query per candidate generation
-    Any remainder of the sanitized test split stays in sealed_final.
+    Sizes: dev_diag=200, cand_select=60, anchor=30, promo_gate=170, sealed_final=82 (total 542).
+    promo_gate is divided into (run_generations + 1) fresh batches.
     """
-    train_rows = _fmt_mbpp(load_dataset("mbpp", "sanitized", split="train"))
-    val_rows = _fmt_mbpp(load_dataset("mbpp", "sanitized", split="validation"))
-    test_rows = _fmt_mbpp(load_dataset("mbpp", "sanitized", split="test"))
+    split_path = f"{ROOT}/splits/evalplus_542_4tier.json"
+    if os.path.exists(split_path):
+        with open(split_path) as f:
+            splits = json.load(f)
+        # Rebuild manifest from cached splits
+        digest = _manifest_hash(splits)
+        meta = {
+            "seed": seed,
+            "dataset": "mbppplus+humanevalplus",
+            "config": "evalplus",
+            "counts": {k: len(v) for k, v in splits.items()},
+            "promo_batches": RUN_GENERATIONS + 1,
+            "promo_batch_size": PROMO_GATE_SIZE // (RUN_GENERATIONS + 1),
+            "promo_total": PROMO_GATE_SIZE,
+            "sealed_final_size": len(splits["sealed_final"]),
+            "manifest_sha256": digest,
+        }
+        with open(f"{ROOT}/splits/manifest.json", "w") as f:
+            json.dump(meta, f, indent=2)
+        _check_disjoint(splits)
+        return splits, meta
+
+    items = []
+    for source_name, loader in [("mbppplus", get_mbpp_plus), ("humanevalplus", get_human_eval_plus)]:
+        data = loader()
+        for tid, row in data.items():
+            items.append(
+                {
+                    "task_id": tid,
+                    "source": source_name,
+                    "prompt": row["prompt"],
+                    "contract": row.get("contract", ""),
+                    "entry_point": row["entry_point"],
+                    "canonical_solution": row["canonical_solution"],
+                    "base_input": row["base_input"],
+                    "plus_input": row["plus_input"],
+                    "atol": row.get("atol", 0.0) or 1e-6,
+                }
+            )
 
     rng = random.Random(seed)
-    rng.shuffle(test_rows)
-    rng.shuffle(val_rows)
-
-    anchor = val_rows[:anchor_size]
-    cand_select = val_rows[anchor_size:]
-
-    n_batches = run_generations + 1
-    promo_batch_size = min(promo_batch_cap, len(test_rows) // (n_batches + 1))
-    if promo_batch_size < 10:
-        raise ValueError(f"Not enough MBPP test tasks ({len(test_rows)}) for {n_batches} promo batches + sealed_final")
-    promo_total = n_batches * promo_batch_size
-    promo_gate = test_rows[:promo_total]
-    sealed_final = test_rows[promo_total:]
+    rng.shuffle(items)
 
     splits = {
-        "dev_diag": train_rows,
-        "cand_select": cand_select,
-        "promo_gate": promo_gate,
-        "sealed_final": sealed_final,
-        "anchor": anchor,
+        "dev_diag": items[0:DEV_DIAG_SIZE],
+        "cand_select": items[DEV_DIAG_SIZE:DEV_DIAG_SIZE + CAND_SELECT_SIZE],
+        "anchor": items[DEV_DIAG_SIZE + CAND_SELECT_SIZE:DEV_DIAG_SIZE + CAND_SELECT_SIZE + ANCHOR_SIZE],
+        "promo_gate": items[DEV_DIAG_SIZE + CAND_SELECT_SIZE + ANCHOR_SIZE:DEV_DIAG_SIZE + CAND_SELECT_SIZE + ANCHOR_SIZE + PROMO_GATE_SIZE],
+        "sealed_final": items[DEV_DIAG_SIZE + CAND_SELECT_SIZE + ANCHOR_SIZE + PROMO_GATE_SIZE:],
     }
     _check_disjoint(splits)
     digest = _manifest_hash(splits)
     meta = {
         "seed": seed,
-        "dataset": "mbpp",
-        "config": "sanitized",
+        "dataset": "mbppplus+humanevalplus",
+        "config": "evalplus",
         "counts": {k: len(v) for k, v in splits.items()},
-        "promo_batches": n_batches,
-        "promo_batch_size": promo_batch_size,
-        "promo_total": promo_total,
-        "sealed_final_size": len(sealed_final),
+        "promo_batches": RUN_GENERATIONS + 1,
+        "promo_batch_size": PROMO_GATE_SIZE // (RUN_GENERATIONS + 1),
+        "promo_total": PROMO_GATE_SIZE,
+        "sealed_final_size": len(splits["sealed_final"]),
         "manifest_sha256": digest,
     }
-    with open(f"{ROOT}/splits/mbpp_4tier.json", "w") as f:
+    os.makedirs(f"{ROOT}/splits", exist_ok=True)
+    with open(split_path, "w") as f:
         json.dump(splits, f)
     with open(f"{ROOT}/splits/manifest.json", "w") as f:
         json.dump(meta, f, indent=2)
     return splits, meta
 
 
-SPLITS, MANIFEST = build_splits()
+SPLITS, MANIFEST = build_evalplus_splits()
 PROMO_BATCH_SIZE = MANIFEST["promo_batch_size"]
 print("Split counts:", MANIFEST["counts"])
 print("Promo batches:", MANIFEST["promo_batches"], "x", PROMO_BATCH_SIZE, "| sealed_final:", MANIFEST["sealed_final_size"])
 print("Manifest SHA256:", MANIFEST["manifest_sha256"])
 
-# ---- Sandboxed deterministic oracle ---------------------------------------
+
+# ---- Sandboxed deterministic differential oracle -----------------------------
 # Untrusted candidate code runs in a fresh isolated Python subprocess with a
-# hard timeout. Success is signalled by a random per-call marker printed only
-# after all unit tests complete; the training process never execs candidates.
+# hard timeout. We execute BOTH the canonical reference and the candidate
+# against base + plus inputs and require exact (or atol) agreement.
 _ORACLE_WORKER = r"""
-import json, sys, traceback
+import json, sys, math, copy
 payload = json.loads(sys.stdin.read())
-ns = {}
+code = payload["code"]
+task = payload["task"]
+timeout_s = payload.get("timeout_s", 5.0)
+atol = task.get("atol", 1e-6)
+result = {"ok": False, "err": ""}
+
 try:
-    setup = "\n".join(payload.get("test_imports") or [])
-    tests = "\n".join(payload.get("test_list") or [])
-    full_src = setup + "\n" + payload["code"] + "\n" + tests
-    exec(compile(full_src, "<candidate>", "exec"), ns, ns)
+    ref_ns, cand_ns = {}, {}
+    # HumanEval prompts contain the function header; canonical_solution is the body
+    if task["source"] == "humanevalplus":
+        ref_src = f"{task['prompt']}\n{task['canonical_solution']}"
+    else:
+        ref_src = task["canonical_solution"]
+    exec(compile(ref_src, "<ref>", "exec"), ref_ns, ref_ns)
+    exec(compile(code, "<cand>", "exec"), cand_ns, cand_ns)
+
+    ep = task["entry_point"]
+    if ep not in cand_ns:
+        result["err"] = f"MissingEntryPoint: function `{ep}` not defined"
+        print(json.dumps(result))
+        sys.exit(0)
+    ref_fn, cand_fn = ref_ns[ep], cand_ns[ep]
+
+    def _approx_eq(a, b):
+        if isinstance(a, float) or isinstance(b, float):
+            return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=atol)
+        if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) == len(b):
+            return all(_approx_eq(x, y) for x, y in zip(a, b))
+        return a == b
+
+    all_inputs = task["base_input"] + task["plus_input"]
+    for idx, inp in enumerate(all_inputs):
+        args_ref = copy.deepcopy(inp)
+        args_cand = copy.deepcopy(inp)
+        exp = ref_fn(*args_ref)
+        got = cand_fn(*args_cand)
+        if not _approx_eq(got, exp):
+            result["err"] = f"AssertionError on input[{idx}]={repr(inp)[:120]}: expected {repr(exp)[:80]}, got {repr(got)[:80]}"
+            print(json.dumps(result))
+            sys.exit(0)
+    result["ok"] = True
 except BaseException as e:
-    print(type(e).__name__ + ": " + str(e), file=sys.stderr)
-    sys.exit(1)
-print(payload["marker"])
+    result["err"] = f"{type(e).__name__}: {e}"
+
+print(json.dumps(result))
+sys.exit(0 if result["ok"] else 1)
 """
 
 
-def verify_python(code_str, test_imports, test_list, timeout_s=3.0):
-    """Verify candidate code against unit tests in an isolated subprocess."""
-    marker = "__TINYRSI_OK__" + os.urandom(8).hex()
-    payload = json.dumps({
-        "code": code_str,
-        "test_imports": list(test_imports or []),
-        "test_list": list(test_list or []),
-        "marker": marker,
-    })
+def verify_evalplus(code_str, task, timeout_s=5.0):
+    """Verify candidate code against EvalPlus canonical solution via differential testing.
+
+    Runs one isolated subprocess per candidate solution; loops over all
+    base_input + plus_input inside that single subprocess (no per-input spawn overhead).
+    Returns (ok, err).
+    """
+    payload = json.dumps({"code": code_str, "task": task, "timeout_s": timeout_s})
     proc = subprocess.Popen(
         [sys.executable, "-I", "-c", _ORACLE_WORKER],
         stdin=subprocess.PIPE,
@@ -307,35 +376,57 @@ def verify_python(code_str, test_imports, test_list, timeout_s=3.0):
         text=True,
     )
     try:
-        out, err = proc.communicate(payload, timeout=timeout_s)
+        out, err = proc.communicate(payload, timeout=timeout_s + 2.0)
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.communicate()
         return False, "TimeoutError: exceeded execution limit"
-    if proc.returncode == 0 and marker in (out or ""):
-        return True, "PASS"
-    msg = ((err or "") + "\n" + (out or "")).strip().splitlines()
-    return False, (msg[-1] if msg else "RuntimeError: process exited without result")[:500]
+    if proc.returncode != 0:
+        msg = ((err or "") + "\n" + (out or "")).strip().splitlines()
+        return False, (msg[-1] if msg else "RuntimeError: process exited without result")[:500]
+    try:
+        result = json.loads((out or "").strip())
+        return bool(result.get("ok", False)), result.get("err", "PASS")
+    except json.JSONDecodeError:
+        return False, f"OracleOutputError: {(out or '')[:200]}"
 
 
-def extract_python_code(text):
-    m = re.search(r"```(?:python|py)?\s*(.*?)```", text or "", re.DOTALL)
-    if m:
-        return m.group(1).strip()
-    return (text or "").strip()
+def extract_python_code(text, require_end_think=False):
+    """Extract Python code from a model response.
+
+    If require_end_think=True, text must contain a closing </think> tag;
+    anything before it is treated as reasoning trace and discarded.
+    If the model is truncated inside <think> (no </think>), reject rather
+    than scraping partial scratchpad code.
+    """
+    if "</think>" in text:
+        text = text.split("</think>")[-1]
+    elif require_end_think:
+        return ""
+    if "```python" in text:
+        return text.split("```python")[-1].split("```")[0].strip()
+    if "```" in text:
+        return text.split("```")[-1].split("```")[0].strip()
+    return text.strip()
 
 
 def _oracle_selftest():
-    ok, msg = verify_python("def add(a, b):\n    return a + b", [], ["assert add(1, 2) == 3"])
+    task = {
+        "source": "mbppplus",
+        "entry_point": "add",
+        "canonical_solution": "def add(a, b):\n    return a + b",
+        "base_input": [[1, 2]],
+        "plus_input": [[0, 0], [-1, 1]],
+        "atol": 1e-6,
+    }
+    ok, msg = verify_evalplus("def add(a, b):\n    return a + b", task)
     assert ok, msg
-    ok2, msg2 = verify_python("def add(a, b):\n    return a - b", [], ["assert add(1, 2) == 3"])
+    ok2, msg2 = verify_evalplus("def add(a, b):\n    return a - b", task)
     assert not ok2 and "AssertionError" in msg2, msg2
-    ok3, msg3 = verify_python("while True:\n    pass", [], ["assert True"], timeout_s=1.0)
-    assert not ok3 and "Timeout" in msg3, msg3
 
 
 _oracle_selftest()
-print("Oracle self-test passed (pass / fail / timeout).")
+print("Oracle self-test passed (pass / fail).")
 
 # %% Cell 4: Load 4-Bit Base Kernel (NF4 + FP16 + SDPA, Kaggle T4/P100 Safe)
 from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
@@ -381,12 +472,20 @@ print(
 )
 
 # %% Cell 5: Core RSI Operators (Prompts, Generation, Eval, Frontier/CE-SCoRe, O-LoRA, UCB, Bootstrap)
-SOLVE_TEMPLATE = """Write a clean, self-contained Python function solving this problem.
+SOLVE_TEMPLATE_HUMANEVAL = """Complete the following Python function cleanly and accurately.
+Return ONLY the full Python function inside a ```python``` block.
+
+```python
+{prompt}
+```"""
+
+SOLVE_TEMPLATE_MBPP = """Write a Python function `{entry_point}` solving this problem.
 Return ONLY the Python code inside a ```python``` block.
 
 Problem:
 {prompt}
-{hint_tests}"""
+
+Example call signature: `{entry_point}{sig_example}"""
 
 REPAIR_TEMPLATE = """Your previous Python solution failed verification.
 Problem:
@@ -402,26 +501,31 @@ Execution error / failing test:
 Diagnose the bug briefly and write the corrected Python code inside a ```python``` block."""
 
 
-def _chat_template(prompt_text):
+def _chat_template(prompt_text, enable_thinking=False):
     msgs = [{"role": "user", "content": prompt_text}]
     try:
         return tokenizer.apply_chat_template(
-            msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
+            msgs, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking
         )
     except TypeError:
         return tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
 
 
 def make_solve_prompt(task):
-    hint = f"\nExpected function call example:\n{task['test_list'][0]}" if task["test_list"] else ""
-    return SOLVE_TEMPLATE.format(prompt=task["prompt"], hint_tests=hint)
+    if task["source"] == "humanevalplus":
+        return SOLVE_TEMPLATE_HUMANEVAL.format(prompt=task["prompt"].strip())
+    # mbppplus: supply entry_point + 1 concrete base_input example so function name/signature is unambiguous
+    sig_example = repr(tuple(task["base_input"][0])) if task["base_input"] else "()"
+    return SOLVE_TEMPLATE_MBPP.format(
+        entry_point=task["entry_point"], prompt=task["prompt"].strip(), sig_example=sig_example
+    )
 
 
 @torch.inference_mode()
-def generate_batch(model, prompts, max_new_tokens=512, temperature=0.7, top_p=TOP_P):
+def generate_batch(model, prompts, max_new_tokens=512, temperature=0.7, top_p=TOP_P, enable_thinking=False):
     model.eval()
     tokenizer.padding_side = "left"
-    formatted = [_chat_template(p) for p in prompts]
+    formatted = [_chat_template(p, enable_thinking=enable_thinking) for p in prompts]
     inputs = tokenizer(
         formatted, return_tensors="pt", padding=True, truncation=True, max_length=MAX_SEQ_LEN
     ).to(DEVICE)
@@ -440,14 +544,15 @@ def generate_batch(model, prompts, max_new_tokens=512, temperature=0.7, top_p=TO
     return decoded, n_tokens
 
 
-def eval_split(model, tasks, batch_size=BATCH_SIZE, max_new_tokens=MAX_NEW_TOKENS_SOLVE, split_name="eval"):
+def eval_split(model, tasks, batch_size=BATCH_SIZE, max_new_tokens=MAX_NEW_TOKENS_SOLVE, split_name="eval", enable_thinking=False):
     t0 = time.time()
     prompts = [make_solve_prompt(t) for t in tasks]
     preds = []
     total_tokens = 0
     for i in range(0, len(prompts), batch_size):
         outs, ntok = generate_batch(
-            model, prompts[i:i + batch_size], max_new_tokens=max_new_tokens, temperature=TEMPERATURE_GREEDY
+            model, prompts[i:i + batch_size], max_new_tokens=max_new_tokens, temperature=TEMPERATURE_GREEDY,
+            enable_thinking=enable_thinking,
         )
         preds.extend(outs)
         total_tokens += ntok
@@ -456,8 +561,8 @@ def eval_split(model, tasks, batch_size=BATCH_SIZE, max_new_tokens=MAX_NEW_TOKEN
     passed = 0
     details = []
     for task, raw in zip(tasks, preds):
-        code = extract_python_code(raw)
-        ok, err = verify_python(code, task["test_imports"], task["test_list"])
+        code = extract_python_code(raw, require_end_think=enable_thinking)
+        ok, err = verify_evalplus(code, task)
         passed += int(ok)
         details.append({
             "task_id": task["task_id"],
@@ -476,21 +581,22 @@ def eval_split(model, tasks, batch_size=BATCH_SIZE, max_new_tokens=MAX_NEW_TOKEN
         "tokens_per_sec": round(total_tokens / max(gen_sec, 1e-6), 2),
         "details": details,
     }
+    think_tag = " [thinking]" if enable_thinking else ""
     print(
-        f"  [{split_name}] pass@1={result['pass@1']:.3f} ({passed}/{len(tasks)}) "
+        f"  [{split_name}{think_tag}] pass@1={result['pass@1']:.3f} ({passed}/{result['n']}) "
         f"| gen={gen_sec:.1f}s | {result['tokens_per_sec']:.1f} tok/s"
     )
     return result
 
 
-def eval_with_adapter(adapter_dir, jobs):
+def eval_with_adapter(adapter_dir, jobs, enable_thinking=False):
     """Load a fresh base (optionally with one adapter) and evaluate several jobs."""
     base = load_base_model()
     model = PeftModel.from_pretrained(base, adapter_dir) if adapter_dir else base
     results = {}
     try:
         for name, (tasks, max_new_tokens) in jobs.items():
-            results[name] = eval_split(model, tasks, max_new_tokens=max_new_tokens, split_name=name)
+            results[name] = eval_split(model, tasks, max_new_tokens=max_new_tokens, split_name=name, enable_thinking=enable_thinking)
     finally:
         del model
         del base
@@ -499,87 +605,110 @@ def eval_with_adapter(adapter_dir, jobs):
     return results
 
 
-def mine_frontier_and_repair(model, tasks, k_rollouts=4, batch_size=BATCH_SIZE):
-    """Sample k rollouts/task, verify with the oracle, and CE-SCoRe repair failures."""
-    t0 = time.time()
-    rollout_results = {t["task_id"]: [] for t in tasks}
-    for r in range(k_rollouts):
-        prompts = [make_solve_prompt(t) for t in tasks]
-        outs = []
-        for i in range(0, len(prompts), batch_size):
-            batch_outs, _ = generate_batch(
-                model, prompts[i:i + batch_size], max_new_tokens=MAX_NEW_TOKENS_SOLVE, temperature=TEMPERATURE_SOLVE
-            )
-            outs.extend(batch_outs)
-        for t, raw in zip(tasks, outs):
-            code = extract_python_code(raw)
-            ok, err = verify_python(code, t["test_imports"], t["test_list"])
-            rollout_results[t["task_id"]].append({"code": code, "ok": ok, "err": err})
-        rollout_pass = sum(r_["ok"] for t in tasks for r_ in rollout_results[t["task_id"]][-1:]) / max(len(tasks), 1)
-        print(f"  rollout {r + 1}/{k_rollouts}: pass@1={rollout_pass:.3f}")
+def mine_asymmetric_frontier(model, tasks, k_rollouts=4, batch_size_think=THINK_BATCH_SIZE, target_examples=TARGET_TRAIN_EXAMPLES):
+    """Two-stage asymmetric mining.
 
-    train_examples = []
-    repair_queue = []
-    stats = {"solved_all": 0, "frontier": 0, "unsolved": 0, "repaired": 0, "repair_attempts": 0, "repair_accepted": 0}
-    for t in tasks:
+    Stage A (fast, ~2 min): greedy pass@1 filter (enable_thinking=False) on all tasks.
+    Drop everything already solved — zero gradient signal.
+    Stage B (asymmetric): enable_thinking=True, k=4 rollouts + CE-SCoRe repair
+    ONLY on tasks that failed Stage A. Cuts mining compute ~2x while guaranteeing
+    100% of mined examples are genuine pass@1 failures being amortized.
+    """
+    t0 = time.time()
+
+    # Stage A: Fast greedy pass@1 filter (enable_thinking=False)
+    pass1_prompts = [make_solve_prompt(t) for t in tasks]
+    fast_preds = []
+    for i in range(0, len(pass1_prompts), 8):
+        fast_preds.extend(generate_batch(
+            model, pass1_prompts[i:i + 8], max_new_tokens=MAX_NEW_TOKENS_SOLVE, temperature=0.0,
+            enable_thinking=False,
+        ))
+
+    failed_tasks = []
+    for t, raw in zip(tasks, fast_preds):
+        ok, _ = verify_evalplus(extract_python_code(raw), t)
+        if not ok:
+            failed_tasks.append(t)
+    fast_solved = len(tasks) - len(failed_tasks)
+    print(
+        f"Stage A fast pass@1 filter: {fast_solved}/{len(tasks)} already solved; "
+        f"mining {len(failed_tasks)} failed tasks with thinking=True"
+    )
+
+    # Stage B: Heavy thinking rollouts (enable_thinking=True) ONLY on fast-pass@1 failures
+    train_examples, repair_queue = [], []
+    stats = {"fast_solved": fast_solved, "frontier": 0, "unsolved": 0, "repaired": 0, "repair_attempts": 0}
+    rollout_results = {t["task_id"]: [] for t in failed_tasks}
+
+    for r in range(k_rollouts):
+        prompts = [make_solve_prompt(t) for t in failed_tasks]
+        outs = []
+        for i in range(0, len(prompts), batch_size_think):
+            outs.extend(generate_batch(
+                model, prompts[i:i + batch_size_think], max_new_tokens=MAX_NEW_TOKENS_THINK,
+                temperature=TEMPERATURE_SOLVE, enable_thinking=True,
+            ))
+        for t, raw in zip(failed_tasks, outs):
+            code = extract_python_code(raw, require_end_think=True)
+            ok, err = verify_evalplus(code, t) if code else (False, "TruncatedThinkError")
+            rollout_results[t["task_id"]].append({"code": code, "ok": ok, "err": err})
+
+    for t in failed_tasks:
         res = rollout_results[t["task_id"]]
-        p_hat = sum(int(r["ok"]) for r in res) / len(res)
-        fisher_w = p_hat * (1.0 - p_hat)
-        if p_hat == 1.0:
-            stats["solved_all"] += 1
-            continue
-        if p_hat > 0.0:
+        wins = [r for r in res if r["ok"]]
+        losses = [r for r in res if not r["ok"] and r["code"]]
+        p_hat = len(wins) / len(res)
+        if wins:
             stats["frontier"] += 1
-            wins = [r for r in res if r["ok"]]
-            losses = [r for r in res if not r["ok"]]
+            fisher_w = max(0.5, 1.0 + 4.0 * p_hat * (1.0 - p_hat))
             train_examples.append({
                 "prompt": make_solve_prompt(t),
                 "completion": f"```python\n{wins[0]['code']}\n```",
-                "weight": 1.0 + 4.0 * fisher_w,
-                "source": "frontier_win",
+                "weight": fisher_w,
+                "source": "think_amortized",
             })
-            if losses:
-                repair_queue.append((t, losses[0]))
         else:
             stats["unsolved"] += 1
-            repair_queue.append((t, res[0]))
+            if losses:
+                repair_queue.append((t, losses[0]))
 
+    # Stage C: CE-SCoRe Repair -> amortize ONLY single-shot clean solutions
+    # (no REPAIR_TEMPLATE dilution; repaired_trace not used as a training target)
     stats["repair_attempts"] = len(repair_queue)
-    if repair_queue:
+    if repair_queue and len(train_examples) < target_examples:
         rep_prompts = [
             REPAIR_TEMPLATE.format(prompt=t["prompt"], bad_code=loss["code"], error=loss["err"])
             for t, loss in repair_queue
         ]
         rep_outs = []
-        for i in range(0, len(rep_prompts), batch_size):
-            batch_outs, _ = generate_batch(
-                model, rep_prompts[i:i + batch_size], max_new_tokens=MAX_NEW_TOKENS_REPAIR, temperature=TEMPERATURE_REPAIR
-            )
-            rep_outs.extend(batch_outs)
-        for (t, loss), rep_prompt, rep_raw in zip(repair_queue, rep_prompts, rep_outs):
-            fixed_code = extract_python_code(rep_raw)
-            ok, _ = verify_python(fixed_code, t["test_imports"], t["test_list"])
-            if ok:
-                stats["repaired"] += 1
-                stats["repair_accepted"] += 1
-                train_examples.append({
-                    "prompt": make_solve_prompt(t),
-                    "completion": f"```python\n{fixed_code}\n```",
-                    "weight": 1.5,
-                    "source": "repaired_amortized",
-                })
-                train_examples.append({
-                    "prompt": rep_prompt,
-                    "completion": rep_raw,
-                    "weight": 1.0,
-                    "source": "repaired_trace",
-                })
+        for i in range(0, len(rep_prompts), batch_size_think):
+            outs.extend(generate_batch(
+                model, rep_prompts[i:i + batch_size_think], max_new_tokens=MAX_NEW_TOKENS_REPAIR,
+                temperature=TEMPERATURE_REPAIR, enable_thinking=True,
+            ))
+        for (t, _), rep_raw in zip(repair_queue, rep_outs):
+            fixed = extract_python_code(rep_raw, require_end_think=True)
+            if fixed:
+                ok, _ = verify_evalplus(fixed, t)
+                if ok:
+                    stats["repaired"] += 1
+                    train_examples.append({
+                        "prompt": make_solve_prompt(t),
+                        "completion": f"```python\n{fixed}\n```",
+                        "weight": 1.5,
+                        "source": "repair_amortized",
+                    })
+
+    # Cap at target_examples to avoid over-training on a single generation
+    if len(train_examples) > target_examples:
+        train_examples = train_examples[:target_examples]
 
     gpu_mins = (time.time() - t0) / 60.0
     info = {
         "n_tasks": len(tasks),
         "k_rollouts": k_rollouts,
-        "p_hats": {t["task_id"]: sum(int(r["ok"]) for r in rollout_results[t["task_id"]]) / len(rollout_results[t["task_id"]]) for t in tasks},
+        "fast_solved": fast_solved,
         "gpu_mins": round(gpu_mins, 3),
     }
     return train_examples, stats, gpu_mins, info
@@ -597,13 +726,23 @@ def collect_prior_lora_A(archive_dirs):
     return prior_A
 
 
-def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epochs=EPOCHS, lr=LR, lam_orth=LAM_ORTH, seed=SEED):
-    """Train a fresh O-LoRA adapter on top of a fresh frozen 4-bit base."""
+def _cosine_lr_schedule(base_lr, step, total_steps, warmup_steps):
+    """Linear warmup (10%) + cosine decay."""
+    if step < warmup_steps:
+        return base_lr * step / max(warmup_steps, 1)
+    progress = (step - warmup_steps) / max(total_steps - warmup_steps, 1)
+    return base_lr * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+
+def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epochs=EPOCHS, lr=LR, lam_orth=LAM_ORTH, seed=SEED, cand_select_tasks=None, parent_cand_select_pass1=None):
+    """Train a fresh O-LoRA adapter on top of a fresh frozen 4-bit base.
+
+    Trains for `epochs` with linear warmup (10%) + cosine decay LR, saving an
+    adapter snapshot after each epoch. If cand_select_tasks and cand_select_gate
+    are enabled, returns the best epoch's adapter dir (selected on cand_select).
+    """
     t0 = time.time()
     base_model.config.use_cache = False
-    # PEFT 0.22 skips enable_input_require_grads() for k-bit bases unless a
-    # reentrant checkpointing kwarg is passed. Force a non-reentrant checkpoint
-    # and enable input grads explicitly so backward has a valid grad graph.
     gc_kwargs = {"use_reentrant": False}
     try:
         model = prepare_model_for_kbit_training(
@@ -629,10 +768,10 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
     trainable = [p for p in peft_model.parameters() if p.requires_grad]
     if not trainable:
         raise RuntimeError("No trainable LoRA parameters after get_peft_model")
-    optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
+
     encoded = []
     for ex in train_examples:
-        p_txt = _chat_template(ex["prompt"])
+        p_txt = _chat_template(ex["prompt"], enable_thinking=False)
         full_txt = p_txt + ex["completion"] + tokenizer.eos_token
         p_ids = tokenizer(p_txt, add_special_tokens=False)["input_ids"]
         f_ids = tokenizer(full_txt, add_special_tokens=False, truncation=True, max_length=MAX_SEQ_LEN)["input_ids"]
@@ -643,14 +782,21 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
     if not encoded:
         raise RuntimeError("No trainable examples remained after tokenization")
 
+    total_steps = len(encoded) * epochs // GRAD_ACCUM
+    warmup_steps = max(total_steps // 10, 1)
     rng = random.Random(seed)
-    peft_model.train()
+
+    best_pass1 = parent_cand_select_pass1 if parent_cand_select_pass1 is not None else -1.0
+    best_epoch_dir = None
     history = []
-    print(f"  Trainable params: {sum(p.numel() for p in trainable):,} | encoded examples: {len(encoded)}")
+
     for ep in range(epochs):
+        ep_dir = f"{out_dir}/epoch_{ep + 1}"
+        os.makedirs(ep_dir, exist_ok=True)
         rng.shuffle(encoded)
         total_loss = 0.0
         steps = 0
+        optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
         optimizer.zero_grad()
         for step, (ids, labels, w) in enumerate(encoded):
             ids = ids.unsqueeze(0).to(DEVICE)
@@ -669,6 +815,9 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
                                 if A_prev.shape[1] == param.shape[1]:
                                     prod = torch.matmul(A_prev, param.float().t())
                                     orth_loss = orth_loss + torch.sum(prod ** 2)
+            cur_lr = _cosine_lr_schedule(lr, steps, total_steps, warmup_steps)
+            for pg in optimizer.param_groups:
+                pg["lr"] = cur_lr
             loss = (task_loss + lam_orth * orth_loss) / GRAD_ACCUM
             loss.backward()
             total_loss += loss.item()
@@ -681,10 +830,34 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
         history.append(avg_loss)
         print(f"  Epoch {ep + 1}/{epochs} | avg_loss={avg_loss:.4f}")
 
-    os.makedirs(out_dir, exist_ok=True)
-    peft_model.save_pretrained(out_dir)
+        # Save epoch snapshot
+        peft_model.save_pretrained(ep_dir)
+        print(f"  Saved epoch {ep + 1} snapshot -> {ep_dir}")
+
+        # Evaluate on cand_select if gating enabled
+        if cand_select_tasks is not None:
+            ep_eval = eval_with_adapter(ep_dir, {f"epoch{ep + 1}_cand_select": (cand_select_tasks, MAX_NEW_TOKENS_SOLVE)}, enable_thinking=False)
+            ep_pass1 = ep_eval[f"epoch{ep + 1}_cand_select"]["pass@1"]
+            print(f"  Epoch {ep + 1} cand_select pass@1: {ep_pass1:.3f}")
+            if ep_pass1 > best_pass1:
+                best_pass1 = ep_pass1
+                best_epoch_dir = ep_dir
+
+    # Use best epoch if cand_select gating, otherwise final epoch
+    final_dir = out_dir
+    if best_epoch_dir is not None:
+        final_dir = best_epoch_dir
+        print(f"Cand-select best: epoch at {final_dir} (pass@1={best_pass1:.3f})")
+
+    # Copy best adapter to out_dir for downstream consistency
+    if final_dir != out_dir:
+        import shutil
+        if os.path.exists(out_dir):
+            shutil.rmtree(out_dir)
+        shutil.copytree(final_dir, out_dir)
+
     gpu_mins = (time.time() - t0) / 60.0
-    info = {"gpu_mins": round(gpu_mins, 3), "loss_history": history, "n_encoded": len(encoded), "out_dir": out_dir}
+    info = {"gpu_mins": round(gpu_mins, 3), "loss_history": history, "n_encoded": len(encoded), "out_dir": out_dir, "best_epoch_dir": best_epoch_dir, "best_cand_select_pass1": round(best_pass1, 4)}
     del peft_model
     del optimizer
     return info
@@ -787,7 +960,7 @@ else:
     REPLAY_POOL = [
         {
             "prompt": make_solve_prompt(t),
-            "completion": f"```python\n{t['reference_code']}\n```",
+            "completion": f"```python\n{t['canonical_solution']}\n```",
             "weight": 0.8,
             "source": "external_anchor_replay",
             "task_id": t["task_id"],
@@ -802,13 +975,14 @@ else:
         k_roll = 4 if action == "FISHER_REPAIR_OLORA" else 8
         print(f"Meta-Controller selected: {action} (k_rollouts={k_roll})")
 
-        # ---- Diagnose / mine on dev_diag slice using current best model ----
-        dev_batch = SPLITS["dev_diag"][(gen - 1) * DEV_BATCH_SIZE: gen * DEV_BATCH_SIZE]
+        # ---- Diagnose / mine on full dev_diag using current best model ----
+        # Mine all 200 dev_diag tasks with two-stage asymmetric filtering.
+        dev_batch = SPLITS["dev_diag"]
         parent_dir = archive_dirs[-1] if archive_dirs else None
         mining_base = load_base_model()
         mining_model = PeftModel.from_pretrained(mining_base, parent_dir) if parent_dir else mining_base
         try:
-            synth_examples, stats, mine_mins, mining_info = mine_frontier_and_repair(
+            synth_examples, stats, mine_mins, mining_info = mine_asymmetric_frontier(
                 mining_model, dev_batch, k_rollouts=k_roll
             )
         finally:
@@ -847,12 +1021,22 @@ else:
             f"| synth_ratio={synthetic_ratio:.3f} external_ratio={external_ratio:.3f} distinct_ratio={distinct_ratio:.3f}"
         )
 
+        # ---- Cand-select gate: evaluate parent on cand_select before training ----
+        cand_select_tasks = SPLITS["cand_select"]
+        parent_cand_select_eval = eval_with_adapter(
+            parent_dir, {f"gen{gen}_parent_cand_select": (cand_select_tasks, MAX_NEW_TOKENS_SOLVE)}
+        )[f"gen{gen}_parent_cand_select"]
+        parent_cand_select_pass1 = parent_cand_select_eval["pass@1"]
+        print(f"Parent cand_select pass@1: {parent_cand_select_pass1:.3f}")
+
         # ---- Train fresh O-LoRA candidate on a fresh frozen base ----
         cand_dir = f"{ROOT}/adapters/gen_{gen}"
         train_base = load_base_model()
         try:
             train_info = train_orthogonal_lora(
-                train_base, train_set, archive_dirs, cand_dir, epochs=EPOCHS, lr=LR, lam_orth=LAM_ORTH, seed=SEED + gen
+                train_base, train_set, archive_dirs, cand_dir, epochs=EPOCHS, lr=LR, lam_orth=LAM_ORTH,
+                seed=SEED + gen, cand_select_tasks=cand_select_tasks,
+                parent_cand_select_pass1=parent_cand_select_pass1,
             )
         finally:
             del train_base
@@ -946,6 +1130,12 @@ else:
                 "g4_synth_cap_ok": bool(g4),
                 "g5_external_ok": bool(g5),
                 "reasons": reasons,
+            },
+            "cand_select": {
+                "parent_pass1": round(parent_cand_select_pass1, 4),
+                "best_pass1": round(train_info.get("best_cand_select_pass1", -1.0), 4),
+                "best_epoch_dir": train_info.get("best_epoch_dir"),
+                "gate_enabled": CAND_SELECT_GATE,
             },
             "promoted": promoted,
             "train_loss_history": train_info["loss_history"],

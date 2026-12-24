@@ -17,11 +17,14 @@ device: "cuda:0"
 state_root: "/kaggle/working/tinyrsi_state"  # local dev: "./tinyrsi_state"
 
 splits:
-  dataset: "mbpp"
-  config: "sanitized"
+  dataset: "mbppplus+humanevalplus"  # EvalPlus: 378 + 164 = 542 disjoint tasks
+  config: "evalplus"
   seed: 42
-  promo_batch_size: 60
-  anchor_size: 25
+  dev_diag_size: 200      # mining pool (re-mined across generations)
+  cand_select_size: 60    # epoch/hyperparam selection gate
+  anchor_size: 30         # non-regression anchor
+  promo_gate_size: 170    # blind promotion gate (split into run_generations+1 batches)
+  sealed_final_size: 82   # locked final audit (remainder)
 
 generation:
   max_new_tokens: 512
@@ -31,13 +34,19 @@ generation:
   temperature_solve: 0.7
   temperature_repair: 0.6
   generations: 3
+  # Asymmetric thinking (Phase 1.5): mining/repair uses thinking=True; eval stays greedy
+  enable_thinking_mining: true
+  enable_thinking_eval: false
+  max_new_tokens_think: 2048
+  think_batch_size: 4
+  target_train_examples: 70  # accumulate frontier+replay before training
 
 training:
   method: "olora"        # orthogonal LoRA (Breakthrough 2)
   lora_r: 8
   lora_alpha: 16
   target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
-  epochs: 2
+  epochs: 3              # cosine LR: 3 epochs, select best on cand_select
   lr: 1.5e-4
   lam_orth: 0.05
   grad_accum: 4
@@ -49,6 +58,7 @@ gate:
   require_ci_positive: true
   diversity_floor: 0.0   # tracked; threshold tuned after E0
   synthetic_cap: 0.7
+  cand_select_gate: true  # only spend promo_gate if cand_select_best > cand_select_parent
 
 controller:
   type: "ucb"
@@ -57,5 +67,6 @@ controller:
   reject_reward_per_min: -0.005
 
 oracle:
-  timeout_s: 3.0
+  timeout_s: 5.0
   isolation: "subprocess"  # never in-process exec on untrusted code
+  differential: true       # run canonical + candidate against base+plus inputs

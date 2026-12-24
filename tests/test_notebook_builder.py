@@ -47,13 +47,20 @@ def test_notebook_contains_full_e0_to_e3_stack():
     nb = json.loads(IPYNB.read_text(encoding="utf-8"))
     text = "\n".join("".join(c["source"]) for c in nb["cells"])
     for needle in (
-        "build_splits",
+        "build_evalplus_splits",
         "manifest_sha256",
         "_check_disjoint",
-        "verify_python",
+        "verify_evalplus",
         "_oracle_selftest",
         "BitsAndBytesConfig",
         "float16",
+        "canonical_solution",
+        "entry_point",
+        "mine_asymmetric_frontier",
+        "ENABLE_THINKING_MINING",
+        "_cosine_lr_schedule",
+        "cand_select_tasks",
+        "best_cand_select_pass1",
         "paired_bootstrap_delta",
         "train_orthogonal_lora",
         "activation_checkpointing_kwargs",
