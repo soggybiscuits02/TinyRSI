@@ -3,5 +3,5 @@
 See docs/architecture.md for the normative specification.
 """
 
-__version__ = "0.0.2"
+__version__ = "0.0.3"
 __all__ = ["__version__"]

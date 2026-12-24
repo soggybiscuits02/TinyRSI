@@ -199,6 +199,23 @@ Every generation atomically checkpoints `(adapters/, ledger.json, experiences.js
 3. **Anchor stability** — does O-LoRA keep `anchor` within ±2–4% of E0?
 4. **Compute efficiency** — does $k=8$ justify 2× the rollout minutes of $k=4$?
 
+### Programmatic Kaggle access
+
+A project-local skill and REST helpers drive Kaggle kernels without the web UI:
+
+- [`.opencode/skills/kaggle/SKILL.md`](.opencode/skills/kaggle/SKILL.md) — API reference, traps, and end-to-end workflow (auto-discovered by OpenCode).
+- [`tools/kaggle/`](tools/kaggle/README.md) — dependency-free Node.js helpers: `kaggle-api.mjs` (`push` / `status` / `output` / `list`), `poll-and-get.mjs` (poll + fetch logs), and `gpu-notebook.ipynb` (GPU-check notebook).
+- [`.opencode/opencode.json`](.opencode/opencode.json) — registers the experimental Kaggle MCP server (`https://www.kaggle.com/mcp`); it forwards `{env:KAGGLE_API_TOKEN}` only.
+
+```bash
+export KAGGLE_API_TOKEN="KGAT_..."   # never commit; or use ~/.kaggle/access_token
+node tools/kaggle/kaggle-api.mjs push YOUR_USERNAME/gpu-check
+node tools/kaggle/poll-and-get.mjs YOUR_USERNAME/gpu-check
+```
+
+The Kaggle MCP endpoint requires interactive OAuth; the REST helpers are the working automation path.
+A GPU-check run verifies the execution path only — it produces no TinyRSI results.
+
 ---
 
 ## Experiment Matrix E0–E8
@@ -227,6 +244,7 @@ Benchmarks & reporting standards: [`docs/benchmarks.md`](docs/benchmarks.md).
 
 ```
 TinyRSI/
+├── .opencode/                # project skill (kaggle) + MCP config
 ├── configs/                  # domains · arms (GRPO/DAPO/…) · controllers
 ├── docs/                     # architecture · mathematics · proofs · benchmarks · governance · roadmap
 ├── paper/                    # LaTeX litepaper (main.tex + references.bib)
@@ -240,7 +258,8 @@ TinyRSI/
 │   └── governance/           # host_controller · promotion · rollback · ledger
 ├── notebooks/                # Kaggle v0 bootstrap (runnable)
 ├── scripts/                  # check_env · run_e0 · run_generation
-├── tests/                    # oracle · splits · governance unit tests
+├── tools/kaggle/             # Kaggle REST helpers + GPU-check notebook
+├── tests/                    # oracle · splits · governance · Kaggle tooling tests
 ├── data/splits/              # 4-tier split manifests (hashed, versioned)
 ├── examples/                 # example ledger / experiences
 └── experiments/              # per-stage run configs & results

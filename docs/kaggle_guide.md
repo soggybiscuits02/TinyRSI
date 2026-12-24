@@ -127,7 +127,15 @@ Before Absolute Zero task generation or GRPO/DAPO, record these four numbers:
    does $k=8$ buy enough extra verified repairs to justify ~2× rollout minutes?
 
 Paste E0 + `ledger.json` into the repo (or chat). There is **no Kaggle MCP** in Arena Agent Mode;
-the agent cannot attach a Kaggle API key or drive T4 sessions remotely.
+the agent cannot attach a Kaggle API key or drive T4 sessions remotely from that mode.
+
+For local OpenCode sessions, the repo ships a Kaggle automation path: the project skill
+[`../.opencode/skills/kaggle/SKILL.md`](../.opencode/skills/kaggle/SKILL.md), REST helpers in
+[`../tools/kaggle/`](../tools/kaggle/README.md) (`kaggle-api.mjs`, `poll-and-get.mjs`,
+`gpu-notebook.ipynb`), and an optional Kaggle MCP entry in `../.opencode/opencode.json`.
+Set `KAGGLE_API_TOKEN` (or use `~/.kaggle/access_token`) and push/poll kernels with the helpers;
+the hosted MCP endpoint (`https://www.kaggle.com/mcp`) requires interactive OAuth and does not
+accept the `KGAT_...` token non-interactively via `mcp-remote`.
 
 ---
 

@@ -24,6 +24,8 @@ experiences.jsonl
 
 # Kaggle
 /kaggle/
+.env
+.kaggle/
 
 # LaTeX build artifacts
 paper/*.aux

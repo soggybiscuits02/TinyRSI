@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tiny-rsi"
-version = "0.0.2"
+version = "0.0.3"
 description = "TinyRSI — Governed recursive self-improvement at 3-4B scale (Compounding Intelligence Ratchet)"
 readme = "README.md"
 requires-python = ">=3.10"
