@@ -590,10 +590,10 @@ def collect_prior_lora_A(archive_dirs):
     for d in archive_dirs:
         w_path = os.path.join(d, "adapter_model.safetensors")
         if os.path.exists(w_path):
-            sd = load_file(w_path, device=DEVICE)
+            sd = load_file(w_path, device="cpu")
             for k, v in sd.items():
                 if "lora_A" in k:
-                    prior_A.setdefault(k, []).append(v.detach().float())
+                    prior_A.setdefault(k, []).append(v.detach().float().to(DEVICE))
     return prior_A
 
 
@@ -601,7 +601,20 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
     """Train a fresh O-LoRA adapter on top of a fresh frozen 4-bit base."""
     t0 = time.time()
     base_model.config.use_cache = False
-    model = prepare_model_for_kbit_training(base_model, use_gradient_checkpointing=True)
+    # PEFT 0.22 skips enable_input_require_grads() for k-bit bases unless a
+    # reentrant checkpointing kwarg is passed. Force a non-reentrant checkpoint
+    # and enable input grads explicitly so backward has a valid grad graph.
+    gc_kwargs = {"use_reentrant": False}
+    try:
+        model = prepare_model_for_kbit_training(
+            base_model, use_gradient_checkpointing=True, activation_checkpointing_kwargs=gc_kwargs
+        )
+    except TypeError:
+        model = prepare_model_for_kbit_training(
+            base_model, use_gradient_checkpointing=True, gradient_checkpointing_kwargs=gc_kwargs
+        )
+    if hasattr(model, "enable_input_require_grads"):
+        model.enable_input_require_grads()
     lora_cfg = LoraConfig(
         r=LORA_R,
         lora_alpha=LORA_ALPHA,
@@ -613,7 +626,10 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
     peft_model = get_peft_model(model, lora_cfg)
     prior_A = collect_prior_lora_A(archive_dirs)
 
-    optimizer = torch.optim.AdamW([p for p in peft_model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
+    trainable = [p for p in peft_model.parameters() if p.requires_grad]
+    if not trainable:
+        raise RuntimeError("No trainable LoRA parameters after get_peft_model")
+    optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
     encoded = []
     for ex in train_examples:
         p_txt = _chat_template(ex["prompt"])
@@ -630,6 +646,7 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
     rng = random.Random(seed)
     peft_model.train()
     history = []
+    print(f"  Trainable params: {sum(p.numel() for p in trainable):,} | encoded examples: {len(encoded)}")
     for ep in range(epochs):
         rng.shuffle(encoded)
         total_loss = 0.0
@@ -657,7 +674,7 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
             total_loss += loss.item()
             steps += 1
             if (step + 1) % GRAD_ACCUM == 0 or (step + 1) == len(encoded):
-                torch.nn.utils.clip_grad_norm_(peft_model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                 optimizer.step()
                 optimizer.zero_grad()
         avg_loss = total_loss / max(steps, 1)

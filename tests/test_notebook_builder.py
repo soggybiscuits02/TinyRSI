@@ -56,6 +56,8 @@ def test_notebook_contains_full_e0_to_e3_stack():
         "float16",
         "paired_bootstrap_delta",
         "train_orthogonal_lora",
+        "activation_checkpointing_kwargs",
+        "enable_input_require_grads",
         "MetaControllerUCB",
         "sealed_final",
     ):
