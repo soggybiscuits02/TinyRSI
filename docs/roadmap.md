@@ -46,7 +46,12 @@ sealed_final, proving the training ratchet transfers compute into pass@1 weights
 **Prerequisite for Phase 2:** need promoted adapters in `archive/` before multi-adapter
 routing can be validated.
 
----
+**E0 Smoke Run (2026-12-24):**
+- Kernel: `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-smoke-qwen3-4b` (kernelId 154647103)
+- `RUN_GENERATIONS=0` — verifies evalplus install, canonical oracle sanity (542/542),
+  E0 anchor/promo_gate pass@1, VRAM, runtime per task before committing to 3-gen loop.
+- Status: polling — see `experiments/e0e3_1p5_smoke_e0.md` (pending results).
+
 
 ## Phase 2 — ARDIV + Multi-Adapter Routing (v0.2)
 
