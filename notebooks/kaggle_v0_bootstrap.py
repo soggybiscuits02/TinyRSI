@@ -27,9 +27,13 @@ def _install_dependencies():
         "accelerate>=1.3.0",
         "datasets>=3.2.0",
         "safetensors>=0.4.0",
-        "evalplus>=1.2.0",
+        "evalplus>=0.1.0",  # latest available: 0.3.1
     ]
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-U", *pkgs])
+    try:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-U", *pkgs])
+    except subprocess.CalledProcessError as e:
+        print(f"PIP INSTALL FAILED: {e}")
+        raise
 
 
 if os.environ.get("TINYRSI_SKIP_PIP", "0") != "1":
@@ -427,6 +431,31 @@ def _oracle_selftest():
 
 _oracle_selftest()
 print("Oracle self-test passed (pass / fail).")
+
+
+def verify_all_canonicals(splits):
+    """100% oracle self-test: verify canonical_solution passes verify_evalplus
+    across every task in all splits (dev_diag + cand_select + anchor +
+    promo_gate + sealed_final). Catches harness bugs before trusting pass@1."""
+    failures = []
+    total = 0
+    for split_name, tasks in splits.items():
+        for t in tasks:
+            total += 1
+            canonical = t["canonical_solution"]
+            ok, err = verify_evalplus(canonical, t)
+            if not ok:
+                failures.append((split_name, t["task_id"], err))
+    print(f"Canonical oracle check: {total - len(failures)}/{total} canonicals pass verify_evalplus")
+    if failures:
+        print("CANONICAL FAILURES:")
+        for split_name, task_id, err in failures[:10]:
+            print(f"  {split_name}/{task_id}: {err[:120]}")
+        raise RuntimeError(f"{len(failures)}/{total} canonical solutions FAILED verify_evalplus — harness bug, do not trust pass@1")
+    print("All canonical solutions verified — oracle is sound.")
+
+
+verify_all_canonicals(SPLITS)
 
 # %% Cell 4: Load 4-Bit Base Kernel (NF4 + FP16 + SDPA, Kaggle T4/P100 Safe)
 from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
