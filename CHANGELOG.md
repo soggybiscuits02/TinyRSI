@@ -1,4 +1,13 @@
 # Changelog
+## 0.0.5 — Phase 1.5 signal calibration (implemented)
+- Replaced MBPP sanitized (257 tasks) with mbppplus+humanevalplus (542 tasks, EvalPlus 80× expanded tests)
+- Split sizes: dev_diag=200, cand_select=60, anchor=30, promo_gate=170, sealed_final=82
+- Two-stage asymmetric mining: fast greedy pass@1 filter → thinking=True k=4 on failures only
+- EvalPlus differential oracle: canonical vs candidate on base+plus inputs, single subprocess
+- Clean </think> extractor with require_end_think; single-shot training targets only (no REPAIR_TEMPLATE dilution)
+- Cosine LR (10% warmup) + epoch checkpoints, cand_select gate before spending promo_gate
+- Updated `configs/base.yaml`, `tests/test_notebook_builder.py`
+
 ## 0.0.4 — E0→E3 Kaggle benchmark (null result)
 - Full 3-generation governed run completed on Kaggle T4 ×2 (`arshmicrosoft/tinyrsi-v0-e0-e3-qwen3-4b` v2)
 - E0 baseline: anchor 0.560, promo 0.745; 4-bit NF4 + FP16 + SDPA on Qwen3-4B

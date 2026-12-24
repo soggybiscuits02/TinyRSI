@@ -31,6 +31,21 @@ and were rolled back; sealed audit delta = 0.0 (no promoted adapters). Per the e
 this is a **documented refutation** — see `experiments/e0e3_kaggle_2026-12-24.md`. The governance
 gate correctly blocked all unverified candidates; no empirical RSI gain is claimed.
 
+## Phase 1.5 — Signal Calibration (v0.1.5) 🔧 *implemented, ready to run*
+
+- [x] EvalPlus splits: mbppplus (378) + humanevalplus (164) = 542 disjoint tasks
+  (dev_diag=200, cand_select=60, anchor=30, promo_gate=170, sealed_final=82)
+- [x] Two-stage asymmetric mining: fast greedy filter → thinking=True k=4 on failures only
+- [x] EvalPlus differential oracle against canonical_solution on base+plus inputs
+- [x] Clean </think> extractor (require_end_think); single-shot training targets only
+- [x] Cosine LR (10% warmup) + epoch checkpoints, cand_select gate before promo_gate
+- [x] Notebook + configs + tests updated (`notebooks/kaggle_v0_bootstrap.py`, `configs/base.yaml`)
+
+**Goal:** Achieve ≥1 G1-passing promotion (`ci_low > 0`) on promo_gate without touching
+sealed_final, proving the training ratchet transfers compute into pass@1 weights.
+**Prerequisite for Phase 2:** need promoted adapters in `archive/` before multi-adapter
+routing can be validated.
+
 ---
 
 ## Phase 2 — ARDIV + Multi-Adapter Routing (v0.2)
