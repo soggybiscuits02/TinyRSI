@@ -58,11 +58,24 @@ function parseArgs(argv) {
 
 function printOutput(output, asJson) {
   console.log("\n=== KERNEL OUTPUT ===");
-  if (asJson || !output || !Array.isArray(output.log)) {
+  if (asJson || !output) {
     console.log(JSON.stringify(output, null, 2));
     return;
   }
-  for (const entry of output.log) {
+  // Kaggle returns `log` as a JSON-encoded string of [{stream_name, time, data}].
+  let log = output.log;
+  if (typeof log === "string") {
+    try {
+      log = JSON.parse(log);
+    } catch {
+      log = null;
+    }
+  }
+  if (!Array.isArray(log)) {
+    console.log(JSON.stringify(output, null, 2));
+    return;
+  }
+  for (const entry of log) {
     const data = typeof entry.data === "string" ? entry.data : JSON.stringify(entry.data);
     const stream = entry.stream_name || "stdout";
     for (const line of data.replace(/\n$/, "").split("\n")) {
@@ -71,7 +84,10 @@ function printOutput(output, asJson) {
   }
   if (Array.isArray(output.files) && output.files.length > 0) {
     console.log("Files:");
-    for (const file of output.files) console.log(`  ${typeof file === "string" ? file : JSON.stringify(file)}`);
+    for (const file of output.files) {
+      const label = file.fileName || file.file_name || JSON.stringify(file);
+      console.log(`  ${label}`);
+    }
   }
 }
 
