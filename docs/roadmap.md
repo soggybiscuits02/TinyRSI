@@ -31,7 +31,7 @@ and were rolled back; sealed audit delta = 0.0 (no promoted adapters). Per the e
 this is a **documented refutation** — see `experiments/e0e3_kaggle_2026-12-24.md`. The governance
 gate correctly blocked all unverified candidates; no empirical RSI gain is claimed.
 
-## Phase 1.5 — Signal Calibration (v0.1.5) 🔧 *harness hardened; E0 smoke v10 passed — 3-gen run launching*
+## Phase 1.5 — Signal Calibration (v0.1.5) 🔧 *harness hardened; E0 smoke v10 passed — 3-gen run in progress*
 
 - [x] EvalPlus splits (evalplus 0.2.1 pinned): mbppplus (399) + humanevalplus (164) = 563 disjoint tasks
   (dev_diag=200, cand_select=60, anchor=30, promo_gate=170, sealed_final=103 remainder)
@@ -65,9 +65,11 @@ routing can be validated.
   by tests. v10 is the first complete run; its measured `Mbpp/599` `ref_time_s=31.7 s`
   confirmed the timeout widening (`b722808`) and led to the `RUN_CANONICAL_SELF_TEST` flag
   and error-taxonomy surfacing (`0a7005c`).
-- Next: `RUN_GENERATIONS=3` from latest `main` with `RUN_CANONICAL_SELF_TEST=False` (pinned
-  manifest still enforced) — see `experiments/e0e3_1p5_smoke_e0.md` for diagnostics and the
-  full wall-clock budget (expected ≈7–10 h; thin vs. 12 h session cap in high-token regime).
+- Next: **launched** `RUN_GENERATIONS=3` from `main` at `fb9569c` with
+  `RUN_CANONICAL_SELF_TEST=False` (pinned manifest still enforced) —
+  kernel `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b` (kernelId `154835226`, v1,
+  `running`). See `experiments/e0e3_1p5_smoke_e0.md` for diagnostics and the full wall-clock
+  budget (expected ≈7–10 h; thin vs. 12 h session cap in high-token regime).
 
 
 ## Phase 2 — ARDIV + Multi-Adapter Routing (v0.2)
