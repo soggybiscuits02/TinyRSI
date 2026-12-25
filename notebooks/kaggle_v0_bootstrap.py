@@ -967,10 +967,11 @@ def mine_asymmetric_frontier(model, tasks, k_rollouts=4, batch_size_think=THINK_
     pass1_prompts = [make_solve_prompt(t) for t in tasks]
     fast_preds = []
     for i in range(0, len(pass1_prompts), 8):
-        fast_preds.extend(generate_batch(
+        batch_fast, _ = generate_batch(
             model, pass1_prompts[i:i + 8], max_new_tokens=MAX_NEW_TOKENS_SOLVE, temperature=0.0,
             enable_thinking=False,
-        ))
+        )
+        fast_preds.extend(batch_fast)
 
     failed_tasks = []
     for t, raw in zip(tasks, fast_preds):
@@ -985,20 +986,34 @@ def mine_asymmetric_frontier(model, tasks, k_rollouts=4, batch_size_think=THINK_
 
     # Stage B: Heavy thinking rollouts (enable_thinking=True) ONLY on fast-pass@1 failures
     train_examples, repair_queue = [], []
-    stats = {"fast_solved": fast_solved, "frontier": 0, "unsolved": 0, "repaired": 0, "repair_attempts": 0}
+    stats = {
+        "fast_solved": fast_solved,
+        "frontier": 0,
+        "unsolved": 0,
+        "repaired": 0,
+        "repair_attempts": 0,
+        "stage_b_rollouts": 0,
+        "truncated_think": 0,
+        "stage_c_rollouts": 0,
+        "stage_c_truncated": 0,
+    }
     rollout_results = {t["task_id"]: [] for t in failed_tasks}
 
     for r in range(k_rollouts):
         prompts = [make_solve_prompt(t) for t in failed_tasks]
         outs = []
         for i in range(0, len(prompts), batch_size_think):
-            outs.extend(generate_batch(
+            batch_outs, _ = generate_batch(
                 model, prompts[i:i + batch_size_think], max_new_tokens=MAX_NEW_TOKENS_THINK,
                 temperature=TEMPERATURE_SOLVE, enable_thinking=True,
-            ))
+            )
+            outs.extend(batch_outs)
+        stats["stage_b_rollouts"] += len(failed_tasks)
         n_ok_r = 0
         for t, raw in zip(failed_tasks, outs):
             code = extract_python_code(raw, require_end_think=True)
+            if not code:
+                stats["truncated_think"] += 1
             ok, err = verify_evalplus(code, t) if code else (False, "TruncatedThinkError")
             n_ok_r += int(ok)
             rollout_results[t["task_id"]].append({"code": code, "ok": ok, "err": err})
@@ -1033,12 +1048,16 @@ def mine_asymmetric_frontier(model, tasks, k_rollouts=4, batch_size_think=THINK_
         ]
         rep_outs = []
         for i in range(0, len(rep_prompts), batch_size_think):
-            rep_outs.extend(generate_batch(
+            rep_batch, _ = generate_batch(
                 model, rep_prompts[i:i + batch_size_think], max_new_tokens=MAX_NEW_TOKENS_REPAIR,
                 temperature=TEMPERATURE_REPAIR, enable_thinking=True,
-            ))
+            )
+            rep_outs.extend(rep_batch)
+        stats["stage_c_rollouts"] = len(repair_queue)
         for (t, _), rep_raw in zip(repair_queue, rep_outs):
             fixed = extract_python_code(rep_raw, require_end_think=True)
+            if not fixed:
+                stats["stage_c_truncated"] += 1
             if fixed:
                 ok, _ = verify_evalplus(fixed, t)
                 if ok:
