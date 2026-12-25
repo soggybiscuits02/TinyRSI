@@ -369,8 +369,9 @@ try:
         if not _approx_eq(got, exp):
             result["err"] = f"AssertionError on input[{idx}]={repr(inp)[:120]}: expected {repr(exp)[:80]}, got {repr(got)[:80]}"
             print(json.dumps(result))
-            break  # exit input loop; ok stays False, sys.exit(1) at end handles it
-    result["ok"] = True
+            break
+    else:
+        result["ok"] = True
 except BaseException as e:
     result["err"] = f"{type(e).__name__}: {e}"
 
