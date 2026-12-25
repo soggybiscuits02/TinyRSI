@@ -65,11 +65,11 @@ routing can be validated.
   by tests. v10 is the first complete run; its measured `Mbpp/599` `ref_time_s=31.7 s`
   confirmed the timeout widening (`b722808`) and led to the `RUN_CANONICAL_SELF_TEST` flag
   and error-taxonomy surfacing (`0a7005c`).
-- Next: **launched** `RUN_GENERATIONS=3` from `main` at `fb9569c` with
-  `RUN_CANONICAL_SELF_TEST=False` (pinned manifest still enforced) —
-  kernel `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b` (kernelId `154835226`, v1,
-  `running`). See `experiments/e0e3_1p5_smoke_e0.md` for diagnostics and the full wall-clock
-  budget (expected ≈7–10 h; thin vs. 12 h session cap in high-token regime).
+- Next: 3-gen kernel `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b` (kernelId `154835226`)
+  launched from `fb9569c` with `RUN_CANONICAL_SELF_TEST=False`; v1 errored in Generation 1 on a
+  `generate_batch` tuple-unpack bug in `mine_asymmetric_frontier` (fixed in `af37e47`, 35/35
+  tests, mining truncation counters added); **v2 running** from `af37e47`. See
+  `experiments/e0e3_1p5_smoke_e0.md` for diagnostics, v1 error detail, and wall-clock budget.
 
 
 ## Phase 2 — ARDIV + Multi-Adapter Routing (v0.2)

@@ -7,7 +7,8 @@
   pass@1, VRAM, runtime per task. Validates the harness before spending GPU-hours on the
   3-generation run.
 - **Status:** v1–v9 ended in `error`; **v10 completed cleanly** (`status=complete`,
-  563/563 canonicals, E0 results below). See the diagnostics and wall-clock budget below.
+  563/563 canonicals, E0 results below). The full 3-gen run **v2 is running** after v1 errored
+  on a mining tuple-unpack bug (fixed; see §"3-generation run" below).
 
 ## Runtime environment (observed in Kaggle logs, v10)
 
@@ -210,15 +211,16 @@ Measured greedy throughput on v10 Kaggle T4: `3.12 s/task` overall (`540.5/170` 
   downloading the per-gen artifacts and restoring/resuming from them (or running fewer
   generations per session) before launching remaining gens.
 
-## 3-generation run (launched 2026-12-25)
+## 3-generation run (launched 2026-12-25; v1 error fixed → v2 running)
 
-- **Kernel:** `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b` (private, kernelId `154835226`, version 1)
+- **Kernel:** `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b` (private, kernelId `154835226`)
   https://www.kaggle.com/code/arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b
-- **Source:** `main` at `fb9569c` (includes `f5390f0`, `b722808`, `0a7005c`), generated into a
-  temp source/notebook with `RUN_GENERATIONS = 3` and `RUN_CANONICAL_SELF_TEST = False`
-  (pinned manifest hash still enforced; default 300 s candidate oracle timeout).
-- **Status:** `running` — poller attached (30 s interval, max 1440 polls ≈ 12 h), log file
-  `C:\Users\ez\AppData\Local\Temp\opencode\tinyrsi_1p5_e0e3_full_poll.txt`.
+- **v1 (source `b4dee6f`, version 1): `error` after ~18 min, inside Generation 1 before any output artifacts were written.**
+  - The full-run path was exercised correctly up to mining: `RUN_CANONICAL_SELF_TEST=False` skipped the self-test with pinned manifest verified; `Split counts` and manifest matched; E0 anchor `0.733 (22/30)` / promo batch0 `0.698 (30/43)` (full-run partition is 4 × `[43,43,42,42]`, so batch0 is 43 tasks); taxonomy E0 anchor `{'AssertionError': 8}`, promo `{'AssertionError': 11, 'TypeError': 2}`.
+  - **Root cause:** `AttributeError: 'list' object has no attribute 'strip'` in `extract_python_code(raw)` called from `mine_asymmetric_frontier` Stage A. `generate_batch` now returns `(decoded_list, n_tokens)` (for tok/s accounting), but all three mining stages still did `*.extend(generate_batch(...))`, inserting the tuple/list instead of the decoded strings. v10 (`RUN_GENERATIONS=0`) skipped Cell 7 entirely, so this call path was untested on Kaggle.
+  - **Fix (`af37e47`):** unpack `(batch_fast, _)`, `(batch_outs, _)`, `(rep_batch, _)` at all three `generate_batch` call sites; added explicit mining diagnostics `stage_b_rollouts`, `truncated_think`, `stage_c_rollouts`, `stage_c_truncated`; added a regression test that executes `mine_asymmetric_frontier` with a tuple-returning `generate_batch` stub and truncation cases. Tests: **35/35 passing**; notebook rebuilt.
+- **v2 (source `af37e47`, version 2): `running`** — generated temp notebook with `RUN_GENERATIONS = 3` and `RUN_CANONICAL_SELF_TEST = False` (pinned manifest still enforced; default 300 s candidate oracle timeout). Poller attached (30 s interval, max 1440 polls ≈ 12 h), log file
+  `C:\Users\ez\AppData\Local\Temp\opencode\tinyrsi_1p5_e0e3_full_v2_poll.txt`.
 - **Outcome:** pending. Claim an RSI gain only if ≥1 generation is promoted with G1
   `ci_low > 0` and G2–G5 pass; record `logs/ledger.json`, `logs/run_summary.json`,
   `logs/sealed_audit.json`, and per-gen gate details when complete.
@@ -227,9 +229,10 @@ Measured greedy throughput on v10 Kaggle T4: `3.12 s/task` overall (`540.5/170` 
 
 | Result | Next Step |
 |---|---|
-| 3-gen run in progress | Wait for completion, download `ledger.json`/`run_summary.json`/`sealed_audit.json` + per-gen details, verify gates from actual logs |
-| v10 complete: canonical oracle 563/563; taxonomy clean; E0 0.712/0.733 above band but 49 promo failures remain | Done: launched 3-generation Phase 1.5 run (`RUN_GENERATIONS=3`) from latest `main` with `RUN_CANONICAL_SELF_TEST=False` (kernel `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b`) |
+| 3-gen v2 run in progress | Wait for completion, download `ledger.json`/`run_summary.json`/`sealed_audit.json` + per-gen details, verify gates from actual logs |
+| Full-run v1 errored at Stage A | Fixed `generate_batch` tuple-unpack in all mining stages (`af37e47`); relaunched as v2 with truncation counters and regression test |
+| v10 complete: canonical oracle 563/563; taxonomy clean; E0 0.712/0.733 above band but 49 promo failures remain | Done: 3-gen run launched (kernel `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b`) |
 | 3-gen: any generation promotes with G1 `ci_low > 0` and G2–G5 pass | Record ledger/run_summary/sealed_audit; Phase 1.5 exit achieved; proceed toward Phase 2 |
-| 3-gen: no generation passes G1 | Document result honestly (do not claim RSI gain); inspect per-gen `mine_mins`/`train_mins` and `gate` fields |
+| 3-gen: no generation passes G1 | Document result honestly (do not claim RSI gain); inspect per-gen `mine_mins`/`train_mins`, `truncated_think` rate, and `gate` fields |
 | Kernel hits 12 h or errors mid-run | Download output artifacts; restore per-gen checkpoints and resume remaining generations or re-scope |
 | v10: canonical oracle <563/563 or harness exception | Pull full output with `tools/kaggle/kaggle-api.mjs output`; fix fail-closed and re-run smoke |
