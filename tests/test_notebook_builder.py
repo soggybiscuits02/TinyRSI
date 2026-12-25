@@ -251,11 +251,12 @@ def test_input_list_normalization_and_task_timeouts():
     assert norm({}) == []
     assert norm(None) == []
     timeout = ns["_task_timeout_s"]
-    assert timeout({}) == 120.0
+    assert timeout({}) == 300.0
     assert timeout({"ref_time_s": 0.01}) == 3.0
     assert timeout({"ref_time_s": 1.0}) == pytest.approx(4.5)
     assert timeout({"ref_time_s": 15.5}) == pytest.approx(48.0)
-    assert timeout({"ref_time_s": 100.0}) == 60.0
+    assert timeout({"ref_time_s": 20.0}) == pytest.approx(61.5)
+    assert timeout({"ref_time_s": 100.0}) == 300.0
 
 
 def test_reference_solution_makes_humaneval_and_mbpp_runnable():

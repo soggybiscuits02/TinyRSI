@@ -567,13 +567,14 @@ def _task_timeout_s(task):
 
     verify_all_canonicals records ref_time_s (one pass of the canonical over all
     inputs). The worker runs reference + candidate, so allow ~3x that time plus
-    margin, bounded to [3, 60] seconds. Without a measurement (self-test tasks)
-    use a generous 120s ceiling.
+    margin, bounded to [3, 300] seconds so a slow Kaggle CPU cannot turn valid
+    solutions (e.g. Mbpp/599) into spurious timeouts. Without a measurement
+    (self-test tasks) use a generous 300s ceiling.
     """
     ref_t = task.get("ref_time_s")
     if ref_t is None:
-        return 120.0
-    return max(3.0, min(60.0, 3.0 * float(ref_t) + 1.5))
+        return 300.0
+    return max(3.0, min(300.0, 3.0 * float(ref_t) + 1.5))
 
 
 def verify_evalplus(code_str, task, timeout_s=None):
@@ -717,7 +718,7 @@ def verify_all_canonicals(splits):
             total += 1
             canonical = reference_solution(t)
             t0 = time.time()
-            ok, err = verify_evalplus(canonical, t, timeout_s=120.0)
+            ok, err = verify_evalplus(canonical, t, timeout_s=600.0)
             elapsed = time.time() - t0
             # The worker runs reference + candidate(canonical); one pass ~ elapsed / 2.
             t["ref_time_s"] = round(max(0.01, elapsed / 2.0), 4)

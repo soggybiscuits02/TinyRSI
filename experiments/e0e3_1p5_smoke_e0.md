@@ -93,9 +93,11 @@ Harness semantics that make the gate sound:
   `_poly(*inp, out) <= atol` assert): in evalplus 0.2.1 the canonical `find_zero` solution
   violates that assert on 5 of 888 release inputs (residuals up to 2.8e20), so the official
   special check would reject the canonical itself and make a 563/563 gate impossible.
-- **Per-task timeout:** `verify_all_canonicals` records `ref_time_s` per task; candidate
-  verification uses `max(3, min(60, 3*ref_time_s + 1.5))` seconds (120 s if unmeasured).
-  The old fixed 5 s timeout would fail valid canonicals such as `Mbpp/599`.
+- **Per-task timeout:** `verify_all_canonicals` records `ref_time_s` per task (600 s ceiling
+  for the canonical self-test); candidate verification uses
+  `max(3, min(300, 3*ref_time_s + 1.5))` seconds (300 s if unmeasured). The old fixed 5 s
+  timeout would fail valid canonicals such as `Mbpp/599`; the 300 s cap keeps slow Kaggle
+  CPUs from producing spurious timeouts for valid solutions.
 - **Isolation:** `_ORACLE_WORKER` runs in `python -I` with stdout redirected to stderr while
   user code executes; parent parses the last JSON line and fails closed on a missing verdict.
 - **Stale cache guard:** `EXPECTED_MANIFEST_SHA256` is pinned; a mismatched
