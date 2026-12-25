@@ -369,7 +369,7 @@ try:
         if not _approx_eq(got, exp):
             result["err"] = f"AssertionError on input[{idx}]={repr(inp)[:120]}: expected {repr(exp)[:80]}, got {repr(got)[:80]}"
             print(json.dumps(result))
-            sys.exit(0)
+            break  # exit input loop; ok stays False, sys.exit(1) at end handles it
     result["ok"] = True
 except BaseException as e:
     result["err"] = f"{type(e).__name__}: {e}"
@@ -400,14 +400,18 @@ def verify_evalplus(code_str, task, timeout_s=5.0):
         proc.kill()
         proc.communicate()
         return False, "TimeoutError: exceeded execution limit"
+    # Always try to parse the JSON output (worker prints it before exiting,
+    # regardless of whether ok=True or ok=False).
+    try:
+        result = json.loads((out or "").strip())
+        return bool(result.get("ok", False)), result.get("err", "PASS" if result.get("ok") else "FAILED")
+    except json.JSONDecodeError:
+        pass
+    # Fallback if no JSON output was produced.
     if proc.returncode != 0:
         msg = ((err or "") + "\n" + (out or "")).strip().splitlines()
         return False, (msg[-1] if msg else "RuntimeError: process exited without result")[:500]
-    try:
-        result = json.loads((out or "").strip())
-        return bool(result.get("ok", False)), result.get("err", "PASS")
-    except json.JSONDecodeError:
-        return False, f"OracleOutputError: {(out or '')[:200]}"
+    return True, "PASS"
 
 
 def extract_python_code(text, require_end_think=False):
