@@ -99,6 +99,7 @@ except Exception as _e:
 # ---- Pinned v0 config (mirrors configs/base.yaml) -------------------------
 ROOT = "/kaggle/working/tinyrsi_v0"
 RUN_GENERATIONS = 3          # set to 0 for an E0-only benchmark run
+RUN_CANONICAL_SELF_TEST = True  # smoke verifies the oracle; full runs may set False (pinned manifest hash still enforced)
 BASE_MODEL_ID = "Qwen/Qwen3-4B"
 SEED = 42
 
@@ -175,6 +176,7 @@ if torch.cuda.is_available():
 CONFIG = {
     "root": ROOT,
     "run_generations": RUN_GENERATIONS,
+    "run_canonical_self_test": RUN_CANONICAL_SELF_TEST,
     "base_model": BASE_MODEL_ID,
     "seed": SEED,
     "load_in_4bit": LOAD_IN_4BIT,
@@ -736,7 +738,14 @@ def verify_all_canonicals(splits):
     print("All canonical solutions verified — oracle is sound.")
 
 
-verify_all_canonicals(SPLITS)
+if RUN_CANONICAL_SELF_TEST:
+    verify_all_canonicals(SPLITS)
+else:
+    print(
+        "Canonical oracle self-test skipped (RUN_CANONICAL_SELF_TEST=False); "
+        f"pinned manifest verified: {MANIFEST['manifest_sha256']}"
+    )
+    print("Using default per-task oracle timeout 300s (no ref_time_s measurements on this kernel).")
 
 # %% Cell 4: Load 4-Bit Base Kernel (NF4 + FP16 + SDPA, Kaggle T4/P100 Safe)
 from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
@@ -854,6 +863,30 @@ def generate_batch(model, prompts, max_new_tokens=512, temperature=0.7, top_p=TO
     return decoded, n_tokens
 
 
+def summarize_error_taxonomy(details):
+    """Bucket failed-task error strings so prompt/oracle problems are visible
+    separately from genuine logic failures. ok rows are omitted."""
+    cats = {}
+    for d in details:
+        if d.get("ok"):
+            continue
+        err = str(d.get("err") or "")
+        if err.startswith("AssertionError"):
+            key = "AssertionError"
+        elif err.startswith("MissingEntryPoint"):
+            key = "MissingEntryPoint"
+        elif err.startswith("TimeoutError"):
+            key = "TimeoutError"
+        elif err.startswith("OracleOutputError"):
+            key = "OracleOutputError"
+        elif err.startswith("TruncatedThinkError"):
+            key = "TruncatedThinkError"
+        else:
+            key = (err.split(":", 1)[0].strip() or "unknown")[:48]
+        cats[key] = cats.get(key, 0) + 1
+    return dict(sorted(cats.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
 def eval_split(model, tasks, batch_size=BATCH_SIZE, max_new_tokens=MAX_NEW_TOKENS_SOLVE, split_name="eval", enable_thinking=False):
     t0 = time.time()
     prompts = [make_solve_prompt(t) for t in tasks]
@@ -881,6 +914,7 @@ def eval_split(model, tasks, batch_size=BATCH_SIZE, max_new_tokens=MAX_NEW_TOKEN
             "code": code,
             "raw": raw,
         })
+    err_taxonomy = summarize_error_taxonomy(details)
     result = {
         "split": split_name,
         "pass@1": passed / max(len(tasks), 1),
@@ -889,6 +923,7 @@ def eval_split(model, tasks, batch_size=BATCH_SIZE, max_new_tokens=MAX_NEW_TOKEN
         "gen_sec": round(gen_sec, 2),
         "tokens": total_tokens,
         "tokens_per_sec": round(total_tokens / max(gen_sec, 1e-6), 2),
+        "error_taxonomy": err_taxonomy,
         "details": details,
     }
     think_tag = " [thinking]" if enable_thinking else ""
@@ -896,6 +931,8 @@ def eval_split(model, tasks, batch_size=BATCH_SIZE, max_new_tokens=MAX_NEW_TOKEN
         f"  [{split_name}{think_tag}] pass@1={result['pass@1']:.3f} ({passed}/{result['n']}) "
         f"| gen={gen_sec:.1f}s | {result['tokens_per_sec']:.1f} tok/s"
     )
+    if err_taxonomy:
+        print(f"  [{split_name}] error taxonomy: {err_taxonomy}")
     return result
 
 

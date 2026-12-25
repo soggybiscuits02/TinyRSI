@@ -316,3 +316,31 @@ def test_phase_1p5_bugfix_invariants():
     assert "find_zero polynomial value" not in source
     assert 't["ref_time_s"]' in source and "_task_timeout_s" in source
     assert "default=json_default" not in source
+    # Full-run kernels can skip the measured canonical pass once smoke proved it;
+    # the pinned manifest hash is still enforced by build_evalplus_splits.
+    assert "RUN_CANONICAL_SELF_TEST" in source and "EXPECTED_MANIFEST_SHA256" in source
+    assert "summarize_error_taxonomy" in source and '"error_taxonomy": err_taxonomy' in source
+
+
+def test_error_taxonomy_buckets_failures_and_omits_passed():
+    _, tree = _source_tree()
+    ns = _exec_nodes([_function_node(tree, "summarize_error_taxonomy")], {})
+    tax = ns["summarize_error_taxonomy"](
+        [
+            {"ok": True, "err": ""},
+            {"ok": False, "err": "AssertionError on input[0]=[1]: expected 2, got 3"},
+            {"ok": False, "err": "AssertionError on input[2]=[4]: expected 5, got 6"},
+            {"ok": False, "err": "MissingEntryPoint: function `foo` not defined"},
+            {"ok": False, "err": "TimeoutError: exceeded execution limit"},
+            {"ok": False, "err": "NameError: name 'x' is not defined"},
+            {"ok": False, "err": "OracleOutputError: worker produced no JSON verdict"},
+        ]
+    )
+    assert tax == {
+        "AssertionError": 2,
+        "MissingEntryPoint": 1,
+        "TimeoutError": 1,
+        "OracleOutputError": 1,
+        "NameError": 1,
+    }
+    assert ns["summarize_error_taxonomy"]([{"ok": True, "err": ""}]) == {}
