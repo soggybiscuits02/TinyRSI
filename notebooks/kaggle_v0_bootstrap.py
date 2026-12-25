@@ -234,6 +234,14 @@ def _check_disjoint(splits):
             seen[tid] = split_name
 
 
+def save_json_atomic(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=2, default=str)
+    os.replace(tmp, path)
+
+
 def build_evalplus_splits(seed=SEED):
     """Build disjoint 4-tier + anchor splits from mbppplus + humanevalplus.
 
@@ -911,14 +919,6 @@ def paired_bootstrap_delta(parent_details, cand_details, n_boot=BOOTSTRAP_RESAMP
     means = diffs[idx].mean(axis=1)
     lo, hi = np.percentile(means, [2.5, 97.5])
     return float(diffs.mean()), float(lo), float(hi)
-
-
-def save_json_atomic(path, obj):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(obj, f, indent=2, default=str)
-    os.replace(tmp, path)
 
 
 class MetaControllerUCB:
