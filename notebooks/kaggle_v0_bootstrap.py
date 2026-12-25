@@ -257,8 +257,7 @@ def build_evalplus_splits(seed=SEED):
             "sealed_final_size": len(splits["sealed_final"]),
             "manifest_sha256": digest,
         }
-        with open(f"{ROOT}/splits/manifest.json", "w") as f:
-            json.dump(meta, f, indent=2)
+        save_json_atomic(f"{ROOT}/splits/manifest.json", meta)
         _check_disjoint(splits)
         return splits, meta
 
@@ -304,10 +303,8 @@ def build_evalplus_splits(seed=SEED):
         "manifest_sha256": digest,
     }
     os.makedirs(f"{ROOT}/splits", exist_ok=True)
-    with open(split_path, "w") as f:
-        json.dump(splits, f)
-    with open(f"{ROOT}/splits/manifest.json", "w") as f:
-        json.dump(meta, f, indent=2)
+    save_json_atomic(split_path, splits)
+    save_json_atomic(f"{ROOT}/splits/manifest.json", meta)
     return splits, meta
 
 
