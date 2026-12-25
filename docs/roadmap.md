@@ -31,7 +31,7 @@ and were rolled back; sealed audit delta = 0.0 (no promoted adapters). Per the e
 this is a **documented refutation** — see `experiments/e0e3_kaggle_2026-12-24.md`. The governance
 gate correctly blocked all unverified candidates; no empirical RSI gain is claimed.
 
-## Phase 1.5 — Signal Calibration (v0.1.5) 🔧 *harness hardened; E0 smoke v10 pending*
+## Phase 1.5 — Signal Calibration (v0.1.5) 🔧 *harness hardened; E0 smoke v10 passed — 3-gen run launching*
 
 - [x] EvalPlus splits (evalplus 0.2.1 pinned): mbppplus (399) + humanevalplus (164) = 563 disjoint tasks
   (dev_diag=200, cand_select=60, anchor=30, promo_gate=170, sealed_final=103 remainder)
@@ -54,12 +54,20 @@ routing can be validated.
 
 **E0 Smoke Run (2026-12-24 → 2026-12-25):**
 - Kernel: `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-smoke-qwen3-4b` (kernelId 154647103)
-- `RUN_GENERATIONS=0` — verifies evalplus 0.2.1 install, canonical oracle sanity (563/563),
-  E0 anchor/promo_gate pass@1, VRAM, runtime per task before committing to the 3-gen loop.
+- `RUN_GENERATIONS=0` — **v10 completed cleanly:** `verify_all_canonicals` **563/563** (pinned
+  manifest `4222cf44…3256b4`), E0 anchor **0.733 (22/30)**, promo batch0 **0.712 (121/170)**,
+  model load 49.8 s, 31.5–36.9 tok/s. Failures: 45/49 promo failures `AssertionError`,
+  2 `TypeError`, 1 `IndexError`, 1 `RecursionError`; **0 `MissingEntryPoint`**, **0
+  `TimeoutError`**, **0 `OracleOutputError`**, 0 empty extracted code. Promo pass@1 is above
+  the expected 0.45–0.65 band (not a harness bug); 49/170 failures remain as mining headroom.
 - v1–v9 all errored in the Kaggle Python 3.13 image (packaging, complex-in-JSON splits,
   oracle worker exit/parsing, HumanEval+ canonical prefix); fixes are committed and covered
-  by tests. v10 is the first run with the complete fixed harness.
-- Status: v10 polling — see `experiments/e0e3_1p5_smoke_e0.md` (pending results).
+  by tests. v10 is the first complete run; its measured `Mbpp/599` `ref_time_s=31.7 s`
+  confirmed the timeout widening (`b722808`) and led to the `RUN_CANONICAL_SELF_TEST` flag
+  and error-taxonomy surfacing (`0a7005c`).
+- Next: `RUN_GENERATIONS=3` from latest `main` with `RUN_CANONICAL_SELF_TEST=False` (pinned
+  manifest still enforced) — see `experiments/e0e3_1p5_smoke_e0.md` for diagnostics and the
+  full wall-clock budget (expected ≈7–10 h; thin vs. 12 h session cap in high-token regime).
 
 
 ## Phase 2 — ARDIV + Multi-Adapter Routing (v0.2)

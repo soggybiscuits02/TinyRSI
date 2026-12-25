@@ -6,10 +6,10 @@
   `evalplus==0.2.1` install, canonical oracle sanity (563/563 required), E0 anchor/promo_gate
   pass@1, VRAM, runtime per task. Validates the harness before spending GPU-hours on the
   3-generation run.
-- **Status:** v1–v9 ended in `error`; **v10 is the first run with the complete hardened
-  harness — results pending (see placeholders below).**
+- **Status:** v1–v9 ended in `error`; **v10 completed cleanly** (`status=complete`,
+  563/563 canonicals, E0 results below). See the diagnostics and wall-clock budget below.
 
-## Runtime environment (observed in Kaggle logs, v9)
+## Runtime environment (observed in Kaggle logs, v10)
 
 | Component | Version / value |
 |---|---|
@@ -105,41 +105,117 @@ Harness semantics that make the gate sound:
 - **Canonical self-test gate:** `verify_all_canonicals(SPLITS)` raises if any of the 563
   canonical solutions fails, so no pass@1 number is produced from a broken oracle.
 
-## Kaggle v10 results (pending — fill from v10 output)
+## Kaggle v10 results (`status=complete`, 2026-12-25)
+
+v10 was pushed from commit `f5390f0` (before the timeout widening `b722808` and the
+taxonomy/self-test flag `0a7005c`). It completed cleanly; the 3-generation run uses the
+newer `main` with `RUN_CANONICAL_SELF_TEST=False`.
 
 ### 1. Canonical oracle sanity (critical gate)
 
 | Metric | Expected | Actual |
 |---|---|---|
-| `verify_all_canonicals` | 563/563 (100%) | *(pending)* |
-| Manifest SHA256 in log | `4222cf44…3256b4` | *(pending)* |
-| Pip versions (`evalplus`, `protobuf`) | `0.2.1`, `>=6.31.1` | *(pending)* |
+| `verify_all_canonicals` | 563/563 (100%) | **563/563 pass, 0 failures** |
+| Manifest SHA256 in log | `4222cf44…3256b4` | `4222cf44…3256b4` (matches) |
+| Pip versions (`evalplus`, `protobuf`) | `0.2.1`, `>=6.31.1` | `0.2.1`, `7.36.2` |
+| Slowest measured canonical (`ref_time_s`) | measured | `Mbpp/599` 31.7472 s; `HumanEval/139` 4.9025 s; `Mbpp/271` 4.4622 s; `Mbpp/392` 4.4110 s; `Mbpp/603` 3.9156 s |
 
-If < 563/563, there is a harness bug — do not trust any pass@1 score.
+The measured `Mbpp/599` 31.75 s canonical time on Kaggle confirms the old 60 s candidate
+cap was too tight; `b722808` now uses `max(3, min(300, 3*ref_time_s + 1.5))` (≈96.7 s for
+this task, 300 s default when unmeasured) and a 600 s ceiling for the canonical self-test.
 
 ### 2. E0 frozen baseline (greedy pass@1, `enable_thinking=False`)
 
-| Split | Pass@1 | Passed / N | Time | Tokens/s |
+| Split | Pass@1 | Passed / N | Gen time | Tokens/s |
 |---|---|---|---|---|
-| `anchor` (30) | *(pending)* | *(pending)* | *(pending)* | *(pending)* |
-| `promo_gate` batch0 (170 for smoke) | *(pending)* | *(pending)* | *(pending)* | *(pending)* |
+| `anchor` (30) | **0.733** | 22/30 | 83.0 s | 36.9 |
+| `promo_gate` batch0 (170 for smoke) | **0.712** | 121/170 | 540.5 s | 31.5 |
 
-Expected range: 0.45–0.65 (EvalPlus expanded tests drop Qwen3-4B from ~74% MBpp sanitized
-into the learnable zone).
+Expected band was 0.45–0.65. E0 is **above** the band (0.712–0.733), not below it: this is
+not a harness failure (no prompt/oracle error classes dominate the failures) — Qwen3-4B is
+simply stronger than expected on these EvalPlus splits. There is still learnable headroom:
+49/170 promo tasks (28.8%) and 8/30 anchor tasks fail. With N=170 paired tasks, roughly
+5 net wins with no regressions is the ballpark needed for `ci_low > 0` (exact threshold
+depends on which tasks flip; see the paired bootstrap).
 
 ### 3. Hardware & timing
 
 | Metric | Actual |
 |---|---|
-| Model load time | *(pending)* s |
-| CUDA allocated MB | *(pending)* |
-| CUDA reserved MB | *(pending)* |
-| Inference tokens/s | *(pending)* |
+| Model load time | 49.8 s |
+| CUDA allocated MB | 2653.2 |
+| CUDA reserved MB | 4087.3 |
+| Inference tokens/s | 31.5 (promo, 170 tasks), 36.9 (anchor, 30 tasks) |
+| Kernel wall-clock (poll-to-complete) | ~17 min (68 × 15 s polls; includes pip install, dataset download, 563-task canonical self-test, load, E0) |
+
+## Four pre-launch diagnostics
+
+### 4.1 Failure taxonomy (`summarize_error_taxonomy` logic on downloaded details JSONs)
+
+| Split | Failures | Taxonomy | Empty extracted code | Notes |
+|---|---:|---|---:|---|
+| E0 `anchor` | 8 / 30 | `AssertionError: 8` | 0 | Failures: `Mbpp/603`, `Mbpp/278`, `Mbpp/641`, `Mbpp/639`, … |
+| E0 `promo_gate` batch0 | 49 / 170 | `AssertionError: 45`, `TypeError: 2`, `IndexError: 1`, `RecursionError: 1` | 0 | `TypeError`: `Mbpp/431` (unhashable `list`), `Mbpp/117` (`float()` on `list`); `IndexError`: `Mbpp/113`; `RecursionError`: `Mbpp/100` |
+
+- `MissingEntryPoint`: **0 / 200** (0%, far below the 3% concern threshold) — prompt/signature
+  templates are clean on both MbppPlus and HumanEvalPlus.
+- `TimeoutError`: **0 / 200**; `OracleOutputError`: **0 / 200**; `TruncatedThinkError`: N/A in
+  E0 (greedy, thinking off).
+- Every failure had non-empty extracted code; 45/49 promo failures are ordinary logic
+  mismatches (`AssertionError`), which is the intended mining frontier for Phase 1.5.
+
+### 4.2 Sweet-spot check
+
+E0 promo pass@1 is **0.712 (121/170)**, above the 0.45–0.65 band; anchor is **0.733
+(22/30)**. Decision: proceed — do not tune prompts/oracle downwards just to hit the band.
+The 49 promo failures (28.8%) are sufficient signal for asymmetric frontier mining, and
+G1 still requires a statistically positive paired gain on the disjoint promo batch.
+
+### 4.3 Canonical wall-clock / caching for the 3-generation run
+
+- v10 proved `563/563` on Kaggle and wrote `splits/evalplus_4tier.json` with per-task
+  `ref_time_s`; local verification took 186.3 s and Kaggle's shared CPU is slower
+  (e.g. `Mbpp/599` 31.75 s on Kaggle).
+- Full-run kernel is built from latest `main` and sets `RUN_CANONICAL_SELF_TEST = False`:
+  the 563-task canonical self-test is skipped (saving the repeated self-test cost), while
+  `build_evalplus_splits` still enforces the pinned `EXPECTED_MANIFEST_SHA256`
+  (`4222cf44…3256b4`). Candidates use the 300 s default per-task oracle timeout.
+
+### 4.4 Full `RUN_GENERATIONS=3` wall-clock projection
+
+Measured greedy throughput on v10 Kaggle T4: `3.12 s/task` overall (`540.5/170` promo,
+`83.0/30` anchor), `31.5–36.9 tok/s`, `49.8 s` per fresh 4-bit model load. `eval_split`'s
+`gen_sec` excludes per-task subprocess verification (~0.5–1 s/task on Kaggle CPU).
+
+| Component | Per-generation estimate |
+|---|---|
+| Mining Stage A (200 greedy dev_diag + verify + load) | ~12–13 min |
+| Mining Stage B: ~58 failed dev tasks × k rollouts (`MAX_NEW_TOKENS_THINK=2048`, thinking on) | **K=4:** ~35 min @300 tok/rollout, ~98 min @800, ~251 min @2048 cap. **K=8:** ~70 min @300, ~197 min @800, ~502 min @2048 |
+| Mining Stage C repair (subset of unsolved failures, thinking on) | ~5–20 min typical (up to ~45 min at cap) |
+| Parent `cand_select` eval (load + 60 tasks + verify) | ~4.5 min |
+| Train 3 epochs + 3 epoch `cand_select` evals + loads | ~17–22 min |
+| Gate evals (parent 43 promo + cand 43 promo + 30 anchor, 2 loads) | ~8 min (0 if `cand_select` gate blocks) |
+| Per-task verification overhead across the above evals | ~10–12 min per gen |
+
+- Expected regime (500–800 avg thinking tokens, UCB explores `k=4` then `k=8` then likely
+  `k=4`): **≈7–10 h for 3 gens**, plus E0 (~10.4 min gen + verify) and sealed audit
+  (~12–14 min for base + best over 103 tasks). This is within Kaggle's typical 12 h GPU
+  session cap, but with **thin margin**.
+- High-token regime (all thinking rollouts near the 2048 cap): the `k=8` generation alone
+  spends up to ~8.4 h in Stage B; the full 3-gen run would exceed 12 h.
+- Checkpointing caveat: atomic per-generation artifacts (`logs/ledger.json`,
+  `logs/gen*_train_info.json`, `logs/experiences.jsonl`, `adapters/gen_*`, result JSONs) are
+  written after each generation, but Cell 7 currently initializes fresh state at kernel
+  start and does not auto-load a previous ledger. A session timeout would require
+  downloading the per-gen artifacts and restoring/resuming from them (or running fewer
+  generations per session) before launching remaining gens.
 
 ## Next Action
 
 | Result | Next Step |
 |---|---|
-| v10: canonical oracle 563/563 + E0 pass@1 in expected range | Launch 3-generation Phase 1.5 run (`RUN_GENERATIONS=3`) |
+| v10 complete: canonical oracle 563/563; taxonomy clean; E0 0.712/0.733 above band but 49 promo failures remain | Launch 3-generation Phase 1.5 run (`RUN_GENERATIONS=3`) from latest `main` with `RUN_CANONICAL_SELF_TEST=False` (kernel `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b`) |
+| 3-gen: any generation promotes with G1 `ci_low > 0` and G2–G5 pass | Record ledger/run_summary/sealed_audit; Phase 1.5 exit achieved; proceed toward Phase 2 |
+| 3-gen: no generation passes G1 | Document result honestly (do not claim RSI gain); inspect per-gen `mine_mins`/`train_mins` and `gate` fields |
+| Kernel hits 12 h or errors mid-run | Download output artifacts; restore per-gen checkpoints and resume remaining generations or re-scope |
 | v10: canonical oracle <563/563 or harness exception | Pull full output with `tools/kaggle/kaggle-api.mjs output`; fix fail-closed and re-run smoke |
-| v10: pass@1 far outside expected range | Investigate prompt/oracle mismatch before training |
