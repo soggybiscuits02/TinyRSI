@@ -31,14 +31,20 @@ and were rolled back; sealed audit delta = 0.0 (no promoted adapters). Per the e
 this is a **documented refutation** — see `experiments/e0e3_kaggle_2026-12-24.md`. The governance
 gate correctly blocked all unverified candidates; no empirical RSI gain is claimed.
 
-## Phase 1.5 — Signal Calibration (v0.1.5) 🔧 *implemented, ready to run*
+## Phase 1.5 — Signal Calibration (v0.1.5) 🔧 *harness hardened; E0 smoke v10 pending*
 
-- [x] EvalPlus splits: mbppplus (378) + humanevalplus (164) = 542 disjoint tasks
-  (dev_diag=200, cand_select=60, anchor=30, promo_gate=170, sealed_final=82)
+- [x] EvalPlus splits (evalplus 0.2.1 pinned): mbppplus (399) + humanevalplus (164) = 563 disjoint tasks
+  (dev_diag=200, cand_select=60, anchor=30, promo_gate=170, sealed_final=103 remainder)
 - [x] Two-stage asymmetric mining: fast greedy filter → thinking=True k=4 on failures only
 - [x] EvalPlus differential oracle against canonical_solution on base+plus inputs
+      (lossless JSON codec preserves complex/tuple/set inputs, e.g. Mbpp/124, Mbpp/252, Mbpp/580,
+      Mbpp/720; EvalPlus special oracles for `are_equivalent`, `sum_div`, output-not-`None` regex
+      tasks; per-task timeout derived from measured canonical runtime; HumanEval/32 `find_zero`
+      uses generic comparison because EvalPlus 0.2.1's `_poly` assert rejects the canonical
+      solution itself on 5/888 inputs)
 - [x] Clean </think> extractor (require_end_think); single-shot training targets only
-- [x] Cosine LR (10% warmup) + epoch checkpoints, cand_select gate before promo_gate
+- [x] Cosine LR (10% warmup, global optimizer steps) + epoch checkpoints; cand_select
+      gate skips promo_gate when no epoch strictly beats parent on cand_select
 - [x] Notebook + configs + tests updated (`notebooks/kaggle_v0_bootstrap.py`, `configs/base.yaml`)
 
 **Goal:** Achieve ≥1 G1-passing promotion (`ci_low > 0`) on promo_gate without touching
@@ -46,11 +52,14 @@ sealed_final, proving the training ratchet transfers compute into pass@1 weights
 **Prerequisite for Phase 2:** need promoted adapters in `archive/` before multi-adapter
 routing can be validated.
 
-**E0 Smoke Run (2026-12-24):**
+**E0 Smoke Run (2026-12-24 → 2026-12-25):**
 - Kernel: `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-smoke-qwen3-4b` (kernelId 154647103)
-- `RUN_GENERATIONS=0` — verifies evalplus install, canonical oracle sanity (542/542),
-  E0 anchor/promo_gate pass@1, VRAM, runtime per task before committing to 3-gen loop.
-- Status: polling — see `experiments/e0e3_1p5_smoke_e0.md` (pending results).
+- `RUN_GENERATIONS=0` — verifies evalplus 0.2.1 install, canonical oracle sanity (563/563),
+  E0 anchor/promo_gate pass@1, VRAM, runtime per task before committing to the 3-gen loop.
+- v1–v9 all errored in the Kaggle Python 3.13 image (packaging, complex-in-JSON splits,
+  oracle worker exit/parsing, HumanEval+ canonical prefix); fixes are committed and covered
+  by tests. v10 is the first run with the complete fixed harness.
+- Status: v10 polling — see `experiments/e0e3_1p5_smoke_e0.md` (pending results).
 
 
 ## Phase 2 — ARDIV + Multi-Adapter Routing (v0.2)

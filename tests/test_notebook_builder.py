@@ -1,14 +1,45 @@
 """Tests for the canonical Kaggle notebook source and its .ipynb build."""
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
+import math
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "notebooks" / "kaggle_v0_bootstrap.py"
 IPYNB = ROOT / "notebooks" / "kaggle_v0_bootstrap.ipynb"
 BUILDER = ROOT / "scripts" / "build_kaggle_notebook.py"
+
+
+def _source_tree():
+    source = SRC.read_text(encoding="utf-8")
+    return source, ast.parse(source)
+
+
+def _function_node(tree, name):
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node
+    raise AssertionError(f"missing function {name}")
+
+
+def _assignment_value(tree, name):
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            return ast.literal_eval(node.value)
+    raise AssertionError(f"missing assignment {name}")
+
+
+def _exec_nodes(nodes, ns):
+    mod = ast.Module(body=nodes, type_ignores=[])
+    exec(compile(ast.fix_missing_locations(mod), "<notebook-source>", "exec"), ns)
+    return ns
 
 
 def _load_builder():
@@ -77,3 +108,210 @@ def test_builder_keeps_cells_separate(tmp_path):
     assert len(nb["cells"]) == 2
     assert "".join(nb["cells"][0]["source"]).strip() == "x = 1"
     assert "".join(nb["cells"][1]["source"]).strip() == "y = 2"
+
+
+def test_json_codec_roundtrips_complex_tuples_sets_and_bytes(tmp_path):
+    _, tree = _source_tree()
+    ns = _exec_nodes(
+        [
+            _function_node(tree, "_json_pack"),
+            _function_node(tree, "json_object_hook"),
+            _function_node(tree, "save_json_atomic"),
+            _function_node(tree, "load_json_file"),
+        ],
+        {"json": json, "os": __import__("os")},
+    )
+    obj = {
+        "z": complex(1, 2),
+        "nest": [complex(-0.0, -1.0), 3.5],
+        "s": {1, 2},
+        "b": b"\x00\x01",
+        "t": (1, (2, 3), complex(4, 5)),
+        "dict": {"tuple_key_values": [(("a", 1), {"nested": (True, None)})]},
+    }
+    path = tmp_path / "sub" / "obj.json"
+    ns["save_json_atomic"](str(path), obj)
+    back = ns["load_json_file"](str(path))
+    assert back["z"] == complex(1, 2)
+    assert back["nest"][0] == complex(-0.0, -1.0) and back["nest"][1] == 3.5
+    assert back["s"] == {1, 2}
+    assert back["b"] == b"\x00\x01"
+    assert back["t"] == (1, (2, 3), complex(4, 5))
+    assert isinstance(back["t"], tuple) and isinstance(back["t"][1], tuple)
+    assert back["dict"] == {"tuple_key_values": [(("a", 1), {"nested": (True, None)})]}
+    assert isinstance(back["dict"]["tuple_key_values"][0][0], tuple)
+
+
+def _oracle_namespace(tree):
+    return _exec_nodes(
+        [_function_node(tree, "_json_pack"), _function_node(tree, "json_object_hook")],
+        {"json": json},
+    )
+
+
+def _run_worker(worker, ns, code, task):
+    payload = json.dumps(ns["_json_pack"]({"code": code, "task": task, "timeout_s": 5.0}))
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", worker],
+        input=payload,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    assert lines, proc.stderr
+    return json.loads(lines[-1]), proc.returncode
+
+
+def test_oracle_worker_handles_complex_tuples_noise_and_special_oracles():
+    _, tree = _source_tree()
+    worker = _assignment_value(tree, "_ORACLE_WORKER")
+    ns = _oracle_namespace(tree)
+
+    task = {
+        "source": "mbppplus",
+        "entry_point": "square",
+        "canonical_solution": "def square(z):\n    return z * z",
+        "base_input": [[1 + 2j]],
+        "plus_input": [[0.5j], [-1e-100j]],
+        "atol": 1e-6,
+    }
+    res_ok, rc_ok = _run_worker(worker, ns, "def square(z):\n    print('noise')\n    return z ** 2", task)
+    assert res_ok["ok"] is True and rc_ok == 0, res_ok
+    res_bad, rc_bad = _run_worker(worker, ns, "def square(z):\n    return z", task)
+    assert res_bad["ok"] is False and "AssertionError" in res_bad["err"] and rc_bad == 1, res_bad
+    res_missing, rc_missing = _run_worker(worker, ns, "def other(z):\n    return z * z", task)
+    assert res_missing["ok"] is False and "MissingEntryPoint" in res_missing["err"] and rc_missing == 1, res_missing
+
+    # Tuple inputs must stay tuples through the payload (Mbpp/580, 720, 106).
+    ttask = {
+        "source": "mbppplus",
+        "entry_point": "add_tuple",
+        "canonical_solution": "def add_tuple(t, d):\n    return t + (d,)",
+        "base_input": [[(1, 2), {"a": 3}]],
+        "plus_input": [[(4,), {}]],
+        "atol": 0.0,
+    }
+    res_t, rc_t = _run_worker(worker, ns, "def add_tuple(t, d):\n    return t + (d,)", ttask)
+    assert res_t["ok"] is True and rc_t == 0, res_t
+    res_list, rc_list = _run_worker(worker, ns, "def add_tuple(t, d):\n    return list(t) + [d]", ttask)
+    assert res_list["ok"] is False and rc_list == 1, res_list
+
+    # NOT_NONE special oracle: re.Match identity must not fail valid regex output.
+    ntask = {
+        "source": "mbppplus",
+        "entry_point": "text_match_three",
+        "canonical_solution": "import re\ndef text_match_three(text):\n    return re.search('ab{3}?', text)",
+        "base_input": [["abbb"]],
+        "plus_input": [["xyz"]],
+        "atol": 0.0,
+    }
+    res_n, rc_n = _run_worker(worker, ns, "import re\ndef text_match_three(text):\n    return re.search('ab{3}?', text)", ntask)
+    assert res_n["ok"] is True and rc_n == 0, res_n
+    res_none, rc_none = _run_worker(worker, ns, "def text_match_three(text):\n    return None", ntask)
+    assert res_none["ok"] is False and rc_none == 1, res_none
+
+    # sum_div special oracle accepts 0; are_equivalent accepts any callable result.
+    stask = {
+        "source": "mbppplus",
+        "entry_point": "sum_div",
+        "canonical_solution": "def sum_div(n):\n    return n",
+        "base_input": [[6]],
+        "plus_input": [[12]],
+        "atol": 0.0,
+    }
+    res_zero, rc_zero = _run_worker(worker, ns, "def sum_div(n):\n    return 0", stask)
+    assert res_zero["ok"] is True and rc_zero == 0, res_zero
+
+    # HumanEval/32 find_zero: generic atol comparison (EvalPlus 0.2.1's _poly assert
+    # rejects canonical itself on 5 release inputs, so it is intentionally omitted).
+    htask = {
+        "source": "humanevalplus",
+        "entry_point": "find_zero",
+        "prompt": "def find_zero(xs):\n",
+        "canonical_solution": "    return 0.5\n",
+        "base_input": [[[1, 2]]],
+        "plus_input": [[[-1, 2]]],
+        "atol": 1e-4,
+    }
+    res_fz, rc_fz = _run_worker(worker, ns, "def find_zero(xs):\n    return 0.5", htask)
+    assert res_fz["ok"] is True and rc_fz == 0, res_fz
+    res_fz_bad, rc_fz_bad = _run_worker(worker, ns, "def find_zero(xs):\n    return 0.6", htask)
+    assert res_fz_bad["ok"] is False and rc_fz_bad == 1, res_fz_bad
+
+
+def test_input_list_normalization_and_task_timeouts():
+    _, tree = _source_tree()
+    ns = _exec_nodes(
+        [_function_node(tree, "_as_input_list"), _function_node(tree, "_task_timeout_s")],
+        {},
+    )
+    norm = ns["_as_input_list"]
+    assert norm([[1]]) == [[1]]
+    assert norm({}) == []
+    assert norm(None) == []
+    timeout = ns["_task_timeout_s"]
+    assert timeout({}) == 120.0
+    assert timeout({"ref_time_s": 0.01}) == 3.0
+    assert timeout({"ref_time_s": 1.0}) == pytest.approx(4.5)
+    assert timeout({"ref_time_s": 15.5}) == pytest.approx(48.0)
+    assert timeout({"ref_time_s": 100.0}) == 60.0
+
+
+def test_reference_solution_makes_humaneval_and_mbpp_runnable():
+    _, tree = _source_tree()
+    ns = _exec_nodes([_function_node(tree, "reference_solution")], {})
+    ref = ns["reference_solution"]
+    he = {"source": "humanevalplus", "prompt": "def f(x):\n", "canonical_solution": "    return x\n"}
+    assert ref(he) == "def f(x):\n\n    return x\n"
+    mbpp = {"source": "mbppplus", "prompt": "ignored", "canonical_solution": "def g():\n    return 1"}
+    assert ref(mbpp) == "def g():\n    return 1"
+    # 563-task evalplus 0.2.1 manifest is pinned to the verified hash.
+    _, tree = _source_tree()
+    assert _assignment_value(tree, "EXPECTED_MANIFEST_SHA256") == (
+        "4222cf4430b8870194ffcfb8d023e46f797c7629e7e6e2cb9c2a27f75b3256b4"
+    )
+    source = SRC.read_text(encoding="utf-8")
+    assert 'reference_solution(t)' in source
+    assert 'Cached splits manifest mismatch' in source
+
+
+def test_promo_batch_partition_is_disjoint_and_exhaustive():
+    _, tree = _source_tree()
+    ns = _exec_nodes([_function_node(tree, "_promo_batch_sizes")], {})
+    sizes = ns["_promo_batch_sizes"](170, 4)
+    assert sizes == [43, 43, 42, 42] and sum(sizes) == 170
+    assert ns["_promo_batch_sizes"](170, 1) == [170]
+    assert ns["_promo_batch_sizes"](563, 4) == [141, 141, 141, 140]
+
+
+def test_cosine_schedule_warms_up_then_single_decay():
+    _, tree = _source_tree()
+    ns = _exec_nodes([_function_node(tree, "_cosine_lr_schedule")], {"math": math})
+    sched = ns["_cosine_lr_schedule"]
+    assert sched(1e-4, 0, 100, 10) == pytest.approx(1e-5)
+    assert sched(1e-4, 9, 100, 10) == pytest.approx(1e-4)
+    assert sched(1e-4, 55, 100, 10) == pytest.approx(5e-5, rel=1e-6)
+    assert sched(1e-4, 99, 100, 10) < 1e-6
+    assert sched(1e-4, 100, 100, 10) == pytest.approx(0.0, abs=1e-12)
+    assert sched(1e-4, 150, 100, 10) == pytest.approx(0.0, abs=1e-12)
+
+
+def test_phase_1p5_bugfix_invariants():
+    source = SRC.read_text(encoding="utf-8")
+    assert "evalplus==0.2.1" in source
+    assert source.index("def save_json_atomic") < source.index("def build_evalplus_splits")
+    assert "rep_outs.extend(" in source
+    assert "shutil.rmtree(out_dir)" not in source
+    assert "promo_gate_skipped" in source
+    assert "beat_parent_cand_select" in source
+    assert "PROMO_BATCH_SIZE " not in source
+    assert "promo_batch_sizes" in source
+    assert "canonical = reference_solution(t)" in source
+    assert 'reference_solution(t)' in source and "EXPECTED_MANIFEST_SHA256" in source
+    # Oracle hardening invariants (tuple/complex preservation, special oracles, timeouts).
+    assert '"__tuple__"' in source and '"__complex__"' in source
+    assert "_MBPP_NOT_NONE" in source and "def _poly" not in source
+    assert "find_zero polynomial value" not in source
+    assert 't["ref_time_s"]' in source and "_task_timeout_s" in source
+    assert "default=json_default" not in source

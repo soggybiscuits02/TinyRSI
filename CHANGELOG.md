@@ -1,7 +1,19 @@
 # Changelog
+## 0.0.6 — Phase 1.5 smoke hardening (EvalPlus 0.2.1 oracle + splits)
+- Pinned `evalplus==0.2.1` in the notebook install cell (0.3.1 resolved to 0.2.1 anyway on Kaggle Python 3.13, after backtracking); kept the full core pip list + `protobuf>=6.31.1`, no `-q`/`-U`
+- Corrected EvalPlus dataset counts from the real 0.2.1 release: MbppPlus is **399** tasks (not 378), HumanEvalPlus 164 → **563** total; split sizes `dev_diag=200, cand_select=60, anchor=30, promo_gate=170, sealed_final=103` (remainder). New cache file `splits/evalplus_4tier.json` avoids the stale v9 split cache
+- **Lossless recursive JSON codec** (`_json_pack` + `json_object_hook`) with `__complex__`, `__tuple__`, `__set__`, `__bytes__` tags, used by `save_json_atomic`, `load_json_file`, and oracle payloads. Fixes v8/v9 `Object of type complex is not JSON serializable` during split persistence/oracle payloads and preserves tuple inputs (`Mbpp/106`, `580`, `720`, `793`) that plain JSON silently turned into lists. Unknown types raise `TypeError` (no silent `default=str` for splits/payloads)
+- **Oracle worker aligned with `evalplus.eval.unsafe_execute`**: special oracles `are_equivalent` (any executed output), `sum_div` (also accepts `0`), MBPP output-not-`None` for `check_str` / `text_match_three` / `text_starta_endb` (fixes `re.Match` identity mismatches); generic exact equality then allclose with the task's real `atol` (missing `atol` remains 0.0; float expected + `atol==0` falls back to `1e-6`); worker stdout redirected to stderr, parent parses the last JSON line and fails closed on missing verdict. HumanEval/32 `find_zero` intentionally uses generic comparison: EvalPlus 0.2.1's `_poly` assert rejects the canonical solution itself on 5/888 release inputs (residuals up to 2.8e20), which would make the 563/563 canonical gate impossible
+- Malformed `Mbpp/793` `plus_input = {}` normalized via `_as_input_list` (official evaluation iterates it as zero plus inputs)
+- **Per-task oracle timeout** replacing the fixed 5s: `verify_all_canonicals` times each canonical and records `ref_time_s`; `_task_timeout_s = max(3, min(60, 3*ref_time_s + 1.5))` (120s without a measurement); parent waits `timeout_s + 2`. Needed because canonical `Mbpp/599` takes ~15s for one pass
+- Promo gate partitioned exhaustively via `_promo_batch_sizes`: `[43,43,42,42]` for 170/4 batches in full runs, `[170]` for smoke; `promo_batch_range` slices gates
+- Training fixes: global cosine LR schedule (10% warmup, 3 epochs), rewritten `train_orthogonal_lora` that copies the best epoch into `out_dir` root (no `rmtree` race), returns `selected_epoch`/`best_epoch_dir`/`cand_select` metrics and `epoch_scores`; Stage C `rep_outs.extend` fix; `cand_select` gate skips `promo_gate` unless the best epoch strictly beats the parent and records `promo_gate_skipped` in the ledger
+- Tests: AST-based coverage for the codec round-trip (complex/tuples/sets/bytes/nested), worker special oracles and tuple preservation, `_as_input_list`/`_task_timeout_s`, promo batch partition, cosine schedule, and source invariants; regenerated `notebooks/kaggle_v0_bootstrap.ipynb` (9 cells)
+- Docs: updated `configs/base.yaml`, `docs/roadmap.md`, `experiments/e0e3_1p5_smoke_e0.md` (v1–v9 failure ledger, real v9 runtime environment, local oracle verification)
+
 ## 0.0.5 — Phase 1.5 signal calibration (implemented)
-- Replaced MBPP sanitized (257 tasks) with mbppplus+humanevalplus (542 tasks, EvalPlus 80× expanded tests)
-- Split sizes: dev_diag=200, cand_select=60, anchor=30, promo_gate=170, sealed_final=82
+- Replaced MBPP sanitized (257 tasks) with mbppplus+humanevalplus (542 tasks at implementation time; corrected to 563 in 0.0.6, EvalPlus 80× expanded tests)
+- Split sizes: dev_diag=200, cand_select=60, anchor=30, promo_gate=170, sealed_final=82 (corrected to 103 in 0.0.6)
 - Two-stage asymmetric mining: fast greedy pass@1 filter → thinking=True k=4 on failures only
 - EvalPlus differential oracle: canonical vs candidate on base+plus inputs, single subprocess
 - Clean </think> extractor with require_end_think; single-shot training targets only (no REPAIR_TEMPLATE dilution)

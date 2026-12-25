@@ -2,7 +2,7 @@
 # =============================================================================
 # Run on Kaggle: Accelerator = GPU T4 x2 (or P100), Internet = On.
 # Run cells in order. Each cell is delimited by "# %% Cell" banners.
-# Domain: Algorithmic Python Synthesis & Repair (MBPP sanitized, 4-tier splits).
+# Domain: Algorithmic Python Synthesis & Repair (EvalPlus mbppplus+humanevalplus, 4-tier splits).
 # Hardware: FP16 + SDPA only (sm_75/sm_60: NO BF16, NO FlashAttention-2).
 # See docs/kaggle_guide.md for the full hardware envelope and docs/governance.md
 # for the promotion gate implemented below.
@@ -28,6 +28,10 @@ def _install_dependencies():
     mismatch with the image's tensorflow (Detected incompatible Protobuf
     Gencode/Runtime versions). We intentionally do NOT use -q so pip errors are
     visible, and do NOT use -U to avoid force-upgrading working packages.
+
+    evalplus is pinned to 0.2.1: evalplus 0.3.1 backtracks to 0.2.1 on the
+    Kaggle Python 3.13 image due to transitive dependency conflicts. evalplus
+    0.2.1 ships MBPP+ 399 tasks + HumanEval+ 164 tasks = 563 tasks total.
     """
     pkgs = [
         "transformers>=4.51.0,<5",
@@ -36,7 +40,7 @@ def _install_dependencies():
         "accelerate>=1.3.0",
         "datasets>=3.2.0",
         "safetensors>=0.4.0",
-        "evalplus>=0.1.0",  # latest available: 0.3.1
+        "evalplus==0.2.1",  # pinned (0.3.1 backtracks); 399 MBPP+ + 164 HumanEval+ = 563
         "protobuf>=6.31.1",  # fix protobuf gencode 6.31.1 vs runtime 5.29.6 mismatch
     ]
     try:
@@ -58,6 +62,7 @@ import math
 import platform
 import random
 import re
+import shutil
 import time
 from pathlib import Path
 
@@ -80,6 +85,16 @@ import transformers
 
 print("transformers:", transformers.__version__, "| peft:", peft.__version__, "| bitsandbytes:", bitsandbytes.__version__)
 print("accelerate:", accelerate.__version__, "| datasets:", datasets.__version__)
+try:
+    from importlib.metadata import version as _pkg_version
+    _proto_v = _pkg_version("protobuf")
+    try:
+        _ep_v = _pkg_version("evalplus")
+    except Exception:
+        _ep_v = "unknown"
+    print("evalplus:", _ep_v, "| protobuf:", _proto_v)  # EvalPlus 0.2.1 pinned; 563 tasks
+except Exception as _e:
+    print("Package version probe skipped:", _e)
 
 # ---- Pinned v0 config (mirrors configs/base.yaml) -------------------------
 ROOT = "/kaggle/working/tinyrsi_v0"
@@ -105,12 +120,12 @@ TEMPERATURE_GREEDY = 0.0
 TOP_P = 0.95
 MAX_SEQ_LEN = 1536
 
-# Splits (EvalPlus: mbppplus 378 + humanevalplus 164 = 542 disjoint tasks)
+# Splits (evalplus 0.2.1: mbppplus 399 + humanevalplus 164 = 563 disjoint tasks)
 DEV_DIAG_SIZE = 200      # mining pool (re-mined across generations)
 CAND_SELECT_SIZE = 60    # epoch/hyperparam selection gate (never touches promo_gate)
 ANCHOR_SIZE = 30         # non-regression anchor
-PROMO_GATE_SIZE = 170    # blind promotion gate (split into run_generations+1 batches)
-SEALED_FINAL_SIZE = 82   # locked final audit (remainder)
+PROMO_GATE_SIZE = 170    # blind promotion gate (partitioned into run_generations+1 batches)
+SEALED_FINAL_SIZE = 103  # locked final audit (remainder: 563 - 460)
 
 # Training (O-LoRA)
 LORA_R = 8
@@ -234,40 +249,125 @@ def _check_disjoint(splits):
             seen[tid] = split_name
 
 
+def _json_pack(o):
+    """Recursively encode values JSON cannot natively round-trip.
+
+    EvalPlus mbpp_deserialize_inputs produces tuples, sets, and complex numbers
+    (e.g. Mbpp/124, 252, 580, 720). Plain json.dumps silently turns tuples into
+    lists, and the former default=str fallback turned complex into strings.
+    Tagged wrappers survive save_json_atomic/load_json_file and oracle payloads.
+    """
+    if o is None or isinstance(o, (bool, int, float, str)):
+        return o
+    if isinstance(o, complex):
+        return {"__complex__": [o.real, o.imag]}
+    if isinstance(o, tuple):
+        return {"__tuple__": [_json_pack(x) for x in o]}
+    if isinstance(o, (set, frozenset)):
+        return {"__set__": [_json_pack(x) for x in o]}
+    if isinstance(o, bytes):
+        return {"__bytes__": list(o)}
+    if isinstance(o, list):
+        return [_json_pack(x) for x in o]
+    if isinstance(o, dict):
+        return {k: _json_pack(v) for k, v in o.items()}
+    try:
+        import numpy as _np
+        if isinstance(o, _np.generic):
+            return _json_pack(o.item())
+        if isinstance(o, _np.ndarray):
+            return _json_pack(o.tolist())
+    except Exception:
+        pass
+    raise TypeError(f"Object of type {type(o).__name__} is not JSON packable")
+
+
+def json_object_hook(d):
+    """Rebuild tagged values produced by _json_pack (bottom-up)."""
+    if len(d) == 1:
+        if "__complex__" in d:
+            re_, im_ = d["__complex__"]
+            return complex(re_, im_)
+        if "__tuple__" in d:
+            return tuple(d["__tuple__"])
+        if "__set__" in d:
+            return set(d["__set__"])
+        if "__bytes__" in d:
+            return bytes(d["__bytes__"])
+    return d
+
+
 def save_json_atomic(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(obj, f, indent=2, default=str)
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(_json_pack(obj), f, indent=2)
     os.replace(tmp, path)
+
+
+def load_json_file(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f, object_hook=json_object_hook)
+
+
+def _promo_batch_sizes(total, n_batches):
+    base, rem = divmod(total, n_batches)
+    return [base + (1 if i < rem else 0) for i in range(n_batches)]
+
+
+EXPECTED_MANIFEST_SHA256 = "4222cf4430b8870194ffcfb8d023e46f797c7629e7e6e2cb9c2a27f75b3256b4"
+
+
+def _as_input_list(value):
+    """EvalPlus 0.2.1 ships Mbpp/793 with plus_input={} (malformed); official
+    evaluation iterates it as zero inputs, so normalize non-lists to []."""
+    return value if isinstance(value, list) else []
+
+
+def reference_solution(task):
+    """Full runnable reference source for a task.
+
+    HumanEval+ stores only the indented function body in canonical_solution,
+    while Mbpp+ stores the complete function. Self-test/replay targets need
+    runnable code, so prepend the HumanEval+ prompt (imports + def + docstring).
+    """
+    if task["source"] == "humanevalplus":
+        return task["prompt"] + "\n" + task["canonical_solution"]
+    return task["canonical_solution"]
+
+
+def _split_manifest(splits, seed):
+    promo_n = RUN_GENERATIONS + 1
+    return {
+        "seed": seed,
+        "dataset": "mbppplus+humanevalplus",
+        "config": "evalplus",
+        "counts": {k: len(v) for k, v in splits.items()},
+        "promo_batches": promo_n,
+        "promo_batch_sizes": _promo_batch_sizes(len(splits["promo_gate"]), promo_n),
+        "promo_total": len(splits["promo_gate"]),
+        "sealed_final_size": len(splits["sealed_final"]),
+        "manifest_sha256": _manifest_hash(splits),
+    }
 
 
 def build_evalplus_splits(seed=SEED):
     """Build disjoint 4-tier + anchor splits from mbppplus + humanevalplus.
 
-    Sizes: dev_diag=200, cand_select=60, anchor=30, promo_gate=170, sealed_final=82 (total 542).
-    promo_gate is divided into (run_generations + 1) fresh batches.
+    Sizes: dev_diag=200, cand_select=60, anchor=30, promo_gate=170,
+    sealed_final=remainder. evalplus 0.2.1 ships 399 mbppplus + 164 humanevalplus
+    = 563 tasks, so sealed_final = 103. promo_gate is partitioned into
+    (run_generations + 1) batches whose sizes differ by at most 1.
     """
-    split_path = f"{ROOT}/splits/evalplus_542_4tier.json"
+    split_path = f"{ROOT}/splits/evalplus_4tier.json"
     if os.path.exists(split_path):
-        with open(split_path) as f:
-            splits = json.load(f)
-        # Rebuild manifest from cached splits
-        digest = _manifest_hash(splits)
-        meta = {
-            "seed": seed,
-            "dataset": "mbppplus+humanevalplus",
-            "config": "evalplus",
-            "counts": {k: len(v) for k, v in splits.items()},
-            "promo_batches": RUN_GENERATIONS + 1,
-            "promo_batch_size": PROMO_GATE_SIZE // (RUN_GENERATIONS + 1),
-            "promo_total": PROMO_GATE_SIZE,
-            "sealed_final_size": len(splits["sealed_final"]),
-            "manifest_sha256": digest,
-        }
-        save_json_atomic(f"{ROOT}/splits/manifest.json", meta)
-        _check_disjoint(splits)
-        return splits, meta
+        splits = load_json_file(split_path)
+        meta = _split_manifest(splits, seed)
+        if meta["manifest_sha256"] == EXPECTED_MANIFEST_SHA256:
+            save_json_atomic(f"{ROOT}/splits/manifest.json", meta)
+            _check_disjoint(splits)
+            return splits, meta
+        print("Cached splits manifest mismatch (expected evalplus 0.2.1 563-task splits); rebuilding...")
 
     items = []
     for source_name, loader in [("mbppplus", get_mbpp_plus), ("humanevalplus", get_human_eval_plus)]:
@@ -281,9 +381,9 @@ def build_evalplus_splits(seed=SEED):
                     "contract": row.get("contract", ""),
                     "entry_point": row["entry_point"],
                     "canonical_solution": row["canonical_solution"],
-                    "base_input": row["base_input"],
-                    "plus_input": row["plus_input"],
-                    "atol": row.get("atol", 0.0) or 1e-6,
+                    "base_input": _as_input_list(row["base_input"]),
+                    "plus_input": _as_input_list(row["plus_input"]),
+                    "atol": row.get("atol", 0.0),
                 }
             )
 
@@ -298,18 +398,12 @@ def build_evalplus_splits(seed=SEED):
         "sealed_final": items[DEV_DIAG_SIZE + CAND_SELECT_SIZE + ANCHOR_SIZE + PROMO_GATE_SIZE:],
     }
     _check_disjoint(splits)
-    digest = _manifest_hash(splits)
-    meta = {
-        "seed": seed,
-        "dataset": "mbppplus+humanevalplus",
-        "config": "evalplus",
-        "counts": {k: len(v) for k, v in splits.items()},
-        "promo_batches": RUN_GENERATIONS + 1,
-        "promo_batch_size": PROMO_GATE_SIZE // (RUN_GENERATIONS + 1),
-        "promo_total": PROMO_GATE_SIZE,
-        "sealed_final_size": len(splits["sealed_final"]),
-        "manifest_sha256": digest,
-    }
+    meta = _split_manifest(splits, seed)
+    assert meta["manifest_sha256"] == EXPECTED_MANIFEST_SHA256, (
+        "EvalPlus split manifest mismatch: expected evalplus==0.2.1 563-task splits "
+        f"({EXPECTED_MANIFEST_SHA256}), got {meta['manifest_sha256']}. "
+        "Check evalplus version and dataset downloads."
+    )
     os.makedirs(f"{ROOT}/splits", exist_ok=True)
     save_json_atomic(split_path, splits)
     save_json_atomic(f"{ROOT}/splits/manifest.json", meta)
@@ -317,10 +411,16 @@ def build_evalplus_splits(seed=SEED):
 
 
 SPLITS, MANIFEST = build_evalplus_splits()
-PROMO_BATCH_SIZE = MANIFEST["promo_batch_size"]
+PROMO_BATCH_SIZES = MANIFEST["promo_batch_sizes"]
 print("Split counts:", MANIFEST["counts"])
-print("Promo batches:", MANIFEST["promo_batches"], "x", PROMO_BATCH_SIZE, "| sealed_final:", MANIFEST["sealed_final_size"])
+print("Promo batches:", MANIFEST["promo_batches"], "x", PROMO_BATCH_SIZES, "| sealed_final:", MANIFEST["sealed_final_size"])
 print("Manifest SHA256:", MANIFEST["manifest_sha256"])
+
+
+def promo_batch_range(batch_idx):
+    """(start, end) slice of the disjoint, exhaustive promo_gate partition."""
+    start = sum(PROMO_BATCH_SIZES[:batch_idx])
+    return start, start + PROMO_BATCH_SIZES[batch_idx]
 
 
 # ---- Sandboxed deterministic differential oracle -----------------------------
@@ -328,66 +428,169 @@ print("Manifest SHA256:", MANIFEST["manifest_sha256"])
 # hard timeout. We execute BOTH the canonical reference and the candidate
 # against base + plus inputs and require exact (or atol) agreement.
 _ORACLE_WORKER = r"""
-import json, sys, math, copy
-payload = json.loads(sys.stdin.read())
+import contextlib, copy, json, math, sys
+
+def _decode_hook(d):
+    if len(d) == 1:
+        if "__complex__" in d:
+            re_, im_ = d["__complex__"]
+            return complex(re_, im_)
+        if "__tuple__" in d:
+            return tuple(d["__tuple__"])
+        if "__set__" in d:
+            return set(d["__set__"])
+        if "__bytes__" in d:
+            return bytes(d["__bytes__"])
+    return d
+
+out_stream = sys.stdout
+payload = json.loads(sys.stdin.read(), object_hook=_decode_hook)
 code = payload["code"]
 task = payload["task"]
-timeout_s = payload.get("timeout_s", 5.0)
-atol = task.get("atol", 1e-6)
 result = {"ok": False, "err": ""}
+
+_MBPP_NOT_NONE = ("check_str", "text_match_three", "text_starta_endb")
+
+
+def _is_floats(x):
+    # Mirrors evalplus.eval.is_floats: atol==0 + float expected -> 1e-6.
+    if isinstance(x, float):
+        return True
+    if isinstance(x, (list, tuple)):
+        return all(isinstance(i, float) for i in x)
+    try:
+        import numpy as _np
+        if isinstance(x, _np.ndarray):
+            return x.dtype == _np.float64 or x.dtype == _np.float32
+    except Exception:
+        pass
+    return False
+
+
+def _close(a, b, atol, rtol=1e-7):
+    # Approximate counterpart of np.testing.assert_allclose (equal_nan=True).
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a == b
+    if isinstance(a, (int, float, complex)) and isinstance(b, (int, float, complex)):
+        try:
+            if isinstance(a, complex) or isinstance(b, complex):
+                ca, cb = complex(a), complex(b)
+                an = (ca.real != ca.real) or (ca.imag != ca.imag)
+                bn = (cb.real != cb.real) or (cb.imag != cb.imag)
+                if an or bn:
+                    return an and bn
+                return abs(ca - cb) <= atol + rtol * abs(cb)
+            fa, fb = float(a), float(b)
+            if math.isnan(fb):
+                return math.isnan(fa)
+            if math.isinf(fb):
+                return fa == fb
+            return abs(fa - fb) <= atol + rtol * abs(fb)
+        except Exception:
+            return False
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(_close(x, y, atol, rtol) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return set(a.keys()) == set(b.keys()) and all(_close(a[k], b[k], atol, rtol) for k in a)
+    return False
+
+
+def _verdict(ok, msg):
+    result["ok"] = bool(ok)
+    result["err"] = "" if ok else msg
+
 
 try:
     ref_ns, cand_ns = {}, {}
-    # HumanEval prompts contain the function header; canonical_solution is the body
     if task["source"] == "humanevalplus":
-        ref_src = f"{task['prompt']}\n{task['canonical_solution']}"
+        ref_src = task["prompt"] + "\n" + task["canonical_solution"]
     else:
         ref_src = task["canonical_solution"]
-    exec(compile(ref_src, "<ref>", "exec"), ref_ns, ref_ns)
-    exec(compile(code, "<cand>", "exec"), cand_ns, cand_ns)
+    # Redirect any prints from reference/candidate code to stderr so stdout
+    # carries only the final JSON verdict.
+    with contextlib.redirect_stdout(sys.stderr):
+        exec(compile(ref_src, "<ref>", "exec"), ref_ns, ref_ns)
+        exec(compile(code, "<cand>", "exec"), cand_ns, cand_ns)
 
-    ep = task["entry_point"]
-    if ep not in cand_ns:
-        result["err"] = f"MissingEntryPoint: function `{ep}` not defined"
-        print(json.dumps(result))
-        sys.exit(0)
-    ref_fn, cand_fn = ref_ns[ep], cand_ns[ep]
-
-    def _approx_eq(a, b):
-        if isinstance(a, float) or isinstance(b, float):
-            return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=atol)
-        if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) == len(b):
-            return all(_approx_eq(x, y) for x, y in zip(a, b))
-        return a == b
-
-    all_inputs = task["base_input"] + task["plus_input"]
-    for idx, inp in enumerate(all_inputs):
-        args_ref = copy.deepcopy(inp)
-        args_cand = copy.deepcopy(inp)
-        exp = ref_fn(*args_ref)
-        got = cand_fn(*args_cand)
-        if not _approx_eq(got, exp):
-            result["err"] = f"AssertionError on input[{idx}]={repr(inp)[:120]}: expected {repr(exp)[:80]}, got {repr(got)[:80]}"
-            print(json.dumps(result))
-            break
-    else:
-        result["ok"] = True
+        ep = task["entry_point"]
+        if ep not in cand_ns:
+            _verdict(False, f"MissingEntryPoint: function `{ep}` not defined")
+        else:
+            ref_fn, cand_fn = ref_ns[ep], cand_ns[ep]
+            dataset = "humaneval" if task["source"] == "humanevalplus" else "mbpp"
+            atol = float(task.get("atol", 0.0) or 0.0)
+            all_inputs = task["base_input"] + task["plus_input"]
+            for idx, inp in enumerate(all_inputs):
+                exp = ref_fn(*copy.deepcopy(inp))
+                got = cand_fn(*copy.deepcopy(inp))
+                try:
+                    exact = bool(got == exp)
+                except Exception:
+                    exact = False
+                ok = exact
+                # ---- EvalPlus special oracles (evalplus.eval.unsafe_execute) ----
+                if dataset == "mbpp":
+                    if ep == "are_equivalent":
+                        ok = True
+                    elif ep == "sum_div":
+                        ok = exact or (got == 0)
+                    elif ep in _MBPP_NOT_NONE:
+                        exp_nn = exp is not None
+                        ok = (got == exp_nn) if isinstance(got, bool) else (exp_nn == (got is not None))
+                # NOTE: EvalPlus 0.2.1's HumanEval/32 `find_zero` special assert
+                # (_poly(*inp, out) <= atol) rejects the canonical solution itself on
+                # 5/888 release inputs, which would make the 563/563 canonical gate
+                # impossible. We therefore keep the generic differential comparison
+                # (canonical output vs candidate, atol=1e-4) for find_zero.
+                # ---- Generic: exact, else allclose(atol) when atol != 0 ----
+                if not ok:
+                    eff_atol = atol
+                    if eff_atol == 0 and _is_floats(exp):
+                        eff_atol = 1e-6
+                    if eff_atol != 0 and _close(got, exp, eff_atol):
+                        ok = True
+                if not ok:
+                    _verdict(False, f"AssertionError on input[{idx}]={repr(inp)[:120]}: expected {repr(exp)[:80]}, got {repr(got)[:80]}")
+                    break
+            else:
+                _verdict(True, "")
 except BaseException as e:
-    result["err"] = f"{type(e).__name__}: {e}"
+    _verdict(False, f"{type(e).__name__}: {e}")
 
-print(json.dumps(result))
+print(json.dumps(result), file=out_stream)
 sys.exit(0 if result["ok"] else 1)
 """
 
 
-def verify_evalplus(code_str, task, timeout_s=5.0):
+def _task_timeout_s(task):
+    """Per-task oracle timeout derived from measured canonical runtime.
+
+    verify_all_canonicals records ref_time_s (one pass of the canonical over all
+    inputs). The worker runs reference + candidate, so allow ~3x that time plus
+    margin, bounded to [3, 60] seconds. Without a measurement (self-test tasks)
+    use a generous 120s ceiling.
+    """
+    ref_t = task.get("ref_time_s")
+    if ref_t is None:
+        return 120.0
+    return max(3.0, min(60.0, 3.0 * float(ref_t) + 1.5))
+
+
+def verify_evalplus(code_str, task, timeout_s=None):
     """Verify candidate code against EvalPlus canonical solution via differential testing.
 
     Runs one isolated subprocess per candidate solution; loops over all
     base_input + plus_input inside that single subprocess (no per-input spawn overhead).
+    Payloads use the lossless JSON codec (complex, tuple, set, bytes) because
+    EvalPlus inputs contain all of these (e.g. Mbpp/124, 252, 580, 720).
+    Comparison mirrors EvalPlus: exact equality, float allclose(atol), and the
+    MBPP special oracles for are_equivalent / sum_div / output-not-None.
+    (HumanEval/32 find_zero uses generic comparison; see the worker note.)
     Returns (ok, err).
     """
-    payload = json.dumps({"code": code_str, "task": task, "timeout_s": timeout_s})
+    if timeout_s is None:
+        timeout_s = _task_timeout_s(task)
+    payload = json.dumps(_json_pack({"code": code_str, "task": task, "timeout_s": timeout_s}))
     proc = subprocess.Popen(
         [sys.executable, "-I", "-c", _ORACLE_WORKER],
         stdin=subprocess.PIPE,
@@ -401,18 +604,19 @@ def verify_evalplus(code_str, task, timeout_s=5.0):
         proc.kill()
         proc.communicate()
         return False, "TimeoutError: exceeded execution limit"
-    # Always try to parse the JSON output (worker prints it before exiting,
-    # regardless of whether ok=True or ok=False).
-    try:
-        result = json.loads((out or "").strip())
-        return bool(result.get("ok", False)), result.get("err", "PASS" if result.get("ok") else "FAILED")
-    except json.JSONDecodeError:
-        pass
-    # Fallback if no JSON output was produced.
+    # The worker prints its JSON verdict as the last stdout line; parse from
+    # the end so any stray output from user code cannot masquerade as a verdict.
+    for line in reversed([ln for ln in (out or "").splitlines() if ln.strip()]):
+        try:
+            result = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(result, dict) and "ok" in result:
+            return bool(result["ok"]), str(result.get("err", "PASS" if result["ok"] else "FAILED"))
     if proc.returncode != 0:
         msg = ((err or "") + "\n" + (out or "")).strip().splitlines()
         return False, (msg[-1] if msg else "RuntimeError: process exited without result")[:500]
-    return True, "PASS"
+    return False, "OracleOutputError: worker produced no JSON verdict"
 
 
 def extract_python_code(text, require_end_think=False):
@@ -447,6 +651,50 @@ def _oracle_selftest():
     assert ok, msg
     ok2, msg2 = verify_evalplus("def add(a, b):\n    return a - b", task)
     assert not ok2 and "AssertionError" in msg2, msg2
+    # Printing inside candidate code must not corrupt the JSON verdict.
+    ok3, msg3 = verify_evalplus("print('debug noise')\ndef add(a, b):\n    print('more noise')\n    return a + b", task)
+    assert ok3, msg3
+    ok4, msg4 = verify_evalplus("def add(a, b):\n    print('noise')\n    return a - b", task)
+    assert not ok4 and "AssertionError" in msg4, msg4
+    # Complex inputs must survive the JSON codec (Mbpp/124 in dev_diag, Mbpp/252 in promo_gate).
+    ctask = {
+        "source": "mbppplus",
+        "entry_point": "square",
+        "canonical_solution": "def square(z):\n    return z * z",
+        "base_input": [[1 + 2j]],
+        "plus_input": [[0.5j], [-1e-100j]],
+        "atol": 1e-6,
+    }
+    ok5, msg5 = verify_evalplus("def square(z):\n    return z ** 2", ctask)
+    assert ok5, msg5
+    ok6, msg6 = verify_evalplus("def square(z):\n    return z", ctask)
+    assert not ok6 and "AssertionError" in msg6, msg6
+    # Tuple inputs must survive the JSON codec (Mbpp/580, 720, 106, 793).
+    ttask = {
+        "source": "mbppplus",
+        "entry_point": "add_tuple",
+        "canonical_solution": "def add_tuple(t, d):\n    return t + (d,)",
+        "base_input": [[(1, 2), {"a": 3}]],
+        "plus_input": [[(4,), {}]],
+        "atol": 0.0,
+    }
+    ok7, msg7 = verify_evalplus("def add_tuple(t, d):\n    return t + (d,)", ttask)
+    assert ok7, msg7
+    ok8, msg8 = verify_evalplus("def add_tuple(t, d):\n    return list(t) + [d]", ttask)
+    assert not ok8, "tuple input was downgraded to list"
+    # EvalPlus special oracle: text_match_three checks output is not None (re.Match != re.Match).
+    ntask = {
+        "source": "mbppplus",
+        "entry_point": "text_match_three",
+        "canonical_solution": "import re\ndef text_match_three(text):\n    return re.search('ab{3}?', text)",
+        "base_input": [["abbb"]],
+        "plus_input": [["xyz"]],
+        "atol": 0.0,
+    }
+    ok9, msg9 = verify_evalplus("import re\ndef text_match_three(text):\n    return re.search('ab{3}?', text)", ntask)
+    assert ok9, msg9
+    ok10, msg10 = verify_evalplus("def text_match_three(text):\n    return None", ntask)
+    assert not ok10 and "AssertionError" in msg10, msg10
 
 
 _oracle_selftest()
@@ -456,22 +704,34 @@ print("Oracle self-test passed (pass / fail).")
 def verify_all_canonicals(splits):
     """100% oracle self-test: verify canonical_solution passes verify_evalplus
     across every task in all splits (dev_diag + cand_select + anchor +
-    promo_gate + sealed_final). Catches harness bugs before trusting pass@1."""
+    promo_gate + sealed_final). Catches harness bugs before trusting pass@1.
+
+    Also records measured per-task canonical runtime (`ref_time_s`) so
+    verify_evalplus sets a task-appropriate subprocess timeout on later evals
+    (the slowest EvalPlus canonical, Mbpp/599, takes ~15s for one pass).
+    """
     failures = []
     total = 0
     for split_name, tasks in splits.items():
         for t in tasks:
             total += 1
-            canonical = t["canonical_solution"]
-            ok, err = verify_evalplus(canonical, t)
+            canonical = reference_solution(t)
+            t0 = time.time()
+            ok, err = verify_evalplus(canonical, t, timeout_s=120.0)
+            elapsed = time.time() - t0
+            # The worker runs reference + candidate(canonical); one pass ~ elapsed / 2.
+            t["ref_time_s"] = round(max(0.01, elapsed / 2.0), 4)
             if not ok:
                 failures.append((split_name, t["task_id"], err))
     print(f"Canonical oracle check: {total - len(failures)}/{total} canonicals pass verify_evalplus")
     if failures:
         print("CANONICAL FAILURES:")
-        for split_name, task_id, err in failures[:10]:
-            print(f"  {split_name}/{task_id}: {err[:120]}")
+        for split_name, task_id, err in failures[:20]:
+            print(f"  {split_name}/{task_id}: {err[:240]}")
         raise RuntimeError(f"{len(failures)}/{total} canonical solutions FAILED verify_evalplus — harness bug, do not trust pass@1")
+    save_json_atomic(f"{ROOT}/splits/evalplus_4tier.json", splits)
+    slowest = sorted(((t.get("ref_time_s", 0.0), t["task_id"]) for tasks in splits.values() for t in tasks), reverse=True)[:5]
+    print("Canonical runtime recorded | slowest ref_time_s:", [(tid, rt) for rt, tid in slowest])
     print("All canonical solutions verified — oracle is sound.")
 
 
@@ -698,10 +958,13 @@ def mine_asymmetric_frontier(model, tasks, k_rollouts=4, batch_size_think=THINK_
                 model, prompts[i:i + batch_size_think], max_new_tokens=MAX_NEW_TOKENS_THINK,
                 temperature=TEMPERATURE_SOLVE, enable_thinking=True,
             ))
+        n_ok_r = 0
         for t, raw in zip(failed_tasks, outs):
             code = extract_python_code(raw, require_end_think=True)
             ok, err = verify_evalplus(code, t) if code else (False, "TruncatedThinkError")
+            n_ok_r += int(ok)
             rollout_results[t["task_id"]].append({"code": code, "ok": ok, "err": err})
+        print(f"  Stage B rollout {r + 1}/{k_rollouts}: {n_ok_r}/{len(failed_tasks)} solved with thinking=True")
 
     for t in failed_tasks:
         res = rollout_results[t["task_id"]]
@@ -732,7 +995,7 @@ def mine_asymmetric_frontier(model, tasks, k_rollouts=4, batch_size_think=THINK_
         ]
         rep_outs = []
         for i in range(0, len(rep_prompts), batch_size_think):
-            outs.extend(generate_batch(
+            rep_outs.extend(generate_batch(
                 model, rep_prompts[i:i + batch_size_think], max_new_tokens=MAX_NEW_TOKENS_REPAIR,
                 temperature=TEMPERATURE_REPAIR, enable_thinking=True,
             ))
@@ -748,6 +1011,7 @@ def mine_asymmetric_frontier(model, tasks, k_rollouts=4, batch_size_think=THINK_
                         "weight": 1.5,
                         "source": "repair_amortized",
                     })
+        print(f"  Stage C repair: {stats['repaired']}/{stats['repair_attempts']} repaired with thinking=True")
 
     # Cap at target_examples to avoid over-training on a single generation
     if len(train_examples) > target_examples:
@@ -776,19 +1040,23 @@ def collect_prior_lora_A(archive_dirs):
 
 
 def _cosine_lr_schedule(base_lr, step, total_steps, warmup_steps):
-    """Linear warmup (10%) + cosine decay."""
-    if step < warmup_steps:
-        return base_lr * step / max(warmup_steps, 1)
+    """Linear warmup (10% of optimizer steps) + single cosine decay to ~0."""
+    if warmup_steps > 0 and step < warmup_steps:
+        return base_lr * float(step + 1) / float(warmup_steps)
     progress = (step - warmup_steps) / max(total_steps - warmup_steps, 1)
+    progress = min(1.0, max(0.0, progress))
     return base_lr * 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
 def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epochs=EPOCHS, lr=LR, lam_orth=LAM_ORTH, seed=SEED, cand_select_tasks=None, parent_cand_select_pass1=None):
     """Train a fresh O-LoRA adapter on top of a fresh frozen 4-bit base.
 
-    Trains for `epochs` with linear warmup (10%) + cosine decay LR, saving an
-    adapter snapshot after each epoch. If cand_select_tasks and cand_select_gate
-    are enabled, returns the best epoch's adapter dir (selected on cand_select).
+    Trains for `epochs` with linear warmup (10%) + cosine decay LR over the
+    global optimizer-step count, saving an adapter snapshot after each epoch.
+    If cand_select_tasks is provided, each epoch is scored on cand_select; the
+    best epoch's adapter files are exported at out_dir root. beat_parent_cand_select
+    is True iff the best epoch strictly beats parent_cand_select_pass1 (or no
+    parent baseline was supplied).
     """
     t0 = time.time()
     base_model.config.use_cache = False
@@ -831,12 +1099,16 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
     if not encoded:
         raise RuntimeError("No trainable examples remained after tokenization")
 
-    total_steps = len(encoded) * epochs // GRAD_ACCUM
+    steps_per_epoch = max(1, math.ceil(len(encoded) / GRAD_ACCUM))
+    total_steps = steps_per_epoch * epochs
     warmup_steps = max(total_steps // 10, 1)
     rng = random.Random(seed)
+    global_step = 0
 
-    best_pass1 = parent_cand_select_pass1 if parent_cand_select_pass1 is not None else -1.0
     best_epoch_dir = None
+    best_epoch_pass1 = -1.0
+    selected_epoch = None
+    epoch_scores = []
     history = []
 
     for ep in range(epochs):
@@ -845,6 +1117,7 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
         rng.shuffle(encoded)
         total_loss = 0.0
         steps = 0
+        cur_lr = lr
         optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
         optimizer.zero_grad()
         for step, (ids, labels, w) in enumerate(encoded):
@@ -864,20 +1137,22 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
                                 if A_prev.shape[1] == param.shape[1]:
                                     prod = torch.matmul(A_prev, param.float().t())
                                     orth_loss = orth_loss + torch.sum(prod ** 2)
-            cur_lr = _cosine_lr_schedule(lr, steps, total_steps, warmup_steps)
+            cur_lr = _cosine_lr_schedule(lr, global_step, total_steps, warmup_steps)
             for pg in optimizer.param_groups:
                 pg["lr"] = cur_lr
-            loss = (task_loss + lam_orth * orth_loss) / GRAD_ACCUM
+            raw_loss = task_loss + lam_orth * orth_loss
+            loss = raw_loss / GRAD_ACCUM
             loss.backward()
-            total_loss += loss.item()
+            total_loss += float(raw_loss.detach().item())
             steps += 1
             if (step + 1) % GRAD_ACCUM == 0 or (step + 1) == len(encoded):
                 torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                 optimizer.step()
                 optimizer.zero_grad()
+                global_step += 1
         avg_loss = total_loss / max(steps, 1)
-        history.append(avg_loss)
-        print(f"  Epoch {ep + 1}/{epochs} | avg_loss={avg_loss:.4f}")
+        history.append(round(avg_loss, 4))
+        print(f"  Epoch {ep + 1}/{epochs} | avg_loss={avg_loss:.4f} | last_lr={cur_lr:.2e}")
 
         # Save epoch snapshot
         peft_model.save_pretrained(ep_dir)
@@ -887,26 +1162,43 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
         if cand_select_tasks is not None:
             ep_eval = eval_with_adapter(ep_dir, {f"epoch{ep + 1}_cand_select": (cand_select_tasks, MAX_NEW_TOKENS_SOLVE)}, enable_thinking=False)
             ep_pass1 = ep_eval[f"epoch{ep + 1}_cand_select"]["pass@1"]
+            epoch_scores.append({"epoch": ep + 1, "pass@1": round(ep_pass1, 4), "dir": ep_dir})
             print(f"  Epoch {ep + 1} cand_select pass@1: {ep_pass1:.3f}")
-            if ep_pass1 > best_pass1:
-                best_pass1 = ep_pass1
+            if ep_pass1 > best_epoch_pass1:
+                best_epoch_pass1 = ep_pass1
                 best_epoch_dir = ep_dir
+                selected_epoch = ep + 1
 
-    # Use best epoch if cand_select gating, otherwise final epoch
-    final_dir = out_dir
+    # Export the selected epoch's adapter files (not the epoch_* subdirs) at
+    # out_dir root so downstream loaders see a standard adapter directory.
+    src_dir = best_epoch_dir if best_epoch_dir is not None else f"{out_dir}/epoch_{epochs}"
+    os.makedirs(out_dir, exist_ok=True)
+    for fname in os.listdir(src_dir):
+        src_path = os.path.join(src_dir, fname)
+        if os.path.isfile(src_path):
+            shutil.copy2(src_path, os.path.join(out_dir, fname))
+
     if best_epoch_dir is not None:
-        final_dir = best_epoch_dir
-        print(f"Cand-select best: epoch at {final_dir} (pass@1={best_pass1:.3f})")
-
-    # Copy best adapter to out_dir for downstream consistency
-    if final_dir != out_dir:
-        import shutil
-        if os.path.exists(out_dir):
-            shutil.rmtree(out_dir)
-        shutil.copytree(final_dir, out_dir)
+        print(f"Cand-select best: epoch {selected_epoch} at {best_epoch_dir} (pass@1={best_epoch_pass1:.3f})")
+    beat_parent = None
+    if parent_cand_select_pass1 is not None:
+        beat_parent = bool(best_epoch_dir is not None and best_epoch_pass1 > parent_cand_select_pass1)
+    elif best_epoch_dir is not None:
+        beat_parent = True
 
     gpu_mins = (time.time() - t0) / 60.0
-    info = {"gpu_mins": round(gpu_mins, 3), "loss_history": history, "n_encoded": len(encoded), "out_dir": out_dir, "best_epoch_dir": best_epoch_dir, "best_cand_select_pass1": round(best_pass1, 4)}
+    info = {
+        "gpu_mins": round(gpu_mins, 3),
+        "loss_history": history,
+        "n_encoded": len(encoded),
+        "out_dir": out_dir,
+        "selected_epoch": selected_epoch,
+        "best_epoch_dir": best_epoch_dir,
+        "best_cand_select_pass1": round(best_epoch_pass1, 4) if best_epoch_dir is not None else None,
+        "parent_cand_select_pass1": round(parent_cand_select_pass1, 4) if parent_cand_select_pass1 is not None else None,
+        "beat_parent_cand_select": beat_parent,
+        "epoch_scores": epoch_scores,
+    }
     del peft_model
     del optimizer
     return info
@@ -956,7 +1248,8 @@ print("Operator definitions ready.")
 # %% Cell 6: E0 — Frozen Qwen3-4B Baseline Benchmark
 print("=== E0: Evaluating frozen base model (greedy pass@1) ===")
 e0_anchor = eval_split(base_model, SPLITS["anchor"], split_name="e0_anchor")
-e0_promo_tasks = SPLITS["promo_gate"][:PROMO_BATCH_SIZE]
+e0_promo_slice = promo_batch_range(0)
+e0_promo_tasks = SPLITS["promo_gate"][e0_promo_slice[0]:e0_promo_slice[1]]
 e0_promo = eval_split(base_model, e0_promo_tasks, split_name="e0_promo_batch0")
 
 E0 = {
@@ -964,7 +1257,7 @@ E0 = {
     "kind": "E0_frozen_baseline",
     "split_manifest_sha256": MANIFEST["manifest_sha256"],
     "promo_batch_index": 0,
-    "promo_batch_size": PROMO_BATCH_SIZE,
+    "promo_batch_size": len(e0_promo_tasks),
     "anchor": {k: v for k, v in e0_anchor.items() if k != "details"},
     "promo": {k: v for k, v in e0_promo.items() if k != "details"},
     "gpu": torch.cuda.get_device_name(0),
@@ -1001,7 +1294,7 @@ else:
     REPLAY_POOL = [
         {
             "prompt": make_solve_prompt(t),
-            "completion": f"```python\n{t['canonical_solution']}\n```",
+            "completion": f"```python\n{reference_solution(t)}\n```",
             "weight": 0.8,
             "source": "external_anchor_replay",
             "task_id": t["task_id"],
@@ -1085,11 +1378,60 @@ else:
             torch.cuda.empty_cache()
         train_mins = train_info["gpu_mins"]
         print(f"Trained candidate adapter in {train_mins:.2f} min -> {cand_dir}")
+        cand_select_best_pass1 = train_info.get("best_cand_select_pass1")
+        cand_select_beat_parent = train_info.get("beat_parent_cand_select")
+        save_json_atomic(f"{ROOT}/logs/gen{gen}_train_info.json", train_info)
+
+        # ---- Cand-select gate: only spend promo_gate if the best epoch beat parent ----
+        if CAND_SELECT_GATE and not cand_select_beat_parent:
+            print(
+                f"Cand-select gate blocked promo_gate: best epoch cand_select={cand_select_best_pass1} "
+                f"did not beat parent={parent_cand_select_pass1:.3f} (spent {train_mins:.2f} min on training)"
+            )
+            total_mins = mine_mins + train_mins
+            controller.update(action, REJECT_REWARD_PER_MIN * total_mins)
+            ledger.append({
+                "gen": gen,
+                "action": action,
+                "k_rollouts": k_roll,
+                "stats": stats,
+                "n_synth": n_synth,
+                "n_replay": len(replay_examples),
+                "synthetic_ratio": round(synthetic_ratio, 4),
+                "external_ratio": round(external_ratio, 4),
+                "distinct_ratio": round(distinct_ratio, 4),
+                "mine_mins": round(mine_mins, 3),
+                "train_mins": round(train_mins, 3),
+                "gate_mins": 0.0,
+                "total_mins": round(total_mins, 3),
+                "cand_select": {
+                    "parent_pass1": round(parent_cand_select_pass1, 4),
+                    "best_pass1": round(cand_select_best_pass1, 4),
+                    "best_epoch_dir": train_info.get("best_epoch_dir"),
+                    "selected_epoch": train_info.get("selected_epoch"),
+                    "epoch_scores": train_info.get("epoch_scores", []),
+                    "gate_enabled": CAND_SELECT_GATE,
+                    "beat_parent": False,
+                },
+                "promo_gate_skipped": True,
+                "promoted": False,
+                "train_loss_history": train_info["loss_history"],
+                "adapter_dir": cand_dir,
+                "controller": {
+                    "counts": dict(controller.counts),
+                    "values": {k: round(v, 6) for k, v in controller.values.items()},
+                },
+            })
+            save_json_atomic(f"{ROOT}/logs/ledger.json", ledger)
+            with open(f"{ROOT}/logs/experiences.jsonl", "w") as f:
+                for row in experiences_log:
+                    f.write(json.dumps(row, default=str) + "\n")
+            continue
 
         # ---- Independent gate: fresh paired promo batch + anchor non-regression ----
-        gate_start = gen * PROMO_BATCH_SIZE
-        gate_batch = SPLITS["promo_gate"][gate_start:gate_start + PROMO_BATCH_SIZE]
-        assert len(gate_batch) == PROMO_BATCH_SIZE, f"promo batch {gen} short: {len(gate_batch)}"
+        gate_start, gate_end = promo_batch_range(gen)
+        gate_batch = SPLITS["promo_gate"][gate_start:gate_end]
+        assert len(gate_batch) == PROMO_BATCH_SIZES[gen], f"promo batch {gen} short: {len(gate_batch)}"
         gate_t0 = time.time()
         parent_eval = eval_with_adapter(
             parent_dir, {f"gen{gen}_parent_promo": (gate_batch, MAX_NEW_TOKENS_SOLVE)}
@@ -1174,9 +1516,12 @@ else:
             },
             "cand_select": {
                 "parent_pass1": round(parent_cand_select_pass1, 4),
-                "best_pass1": round(train_info.get("best_cand_select_pass1", -1.0), 4),
+                "best_pass1": round(cand_select_best_pass1, 4),
                 "best_epoch_dir": train_info.get("best_epoch_dir"),
+                "selected_epoch": train_info.get("selected_epoch"),
+                "epoch_scores": train_info.get("epoch_scores", []),
                 "gate_enabled": CAND_SELECT_GATE,
+                "beat_parent": True,
             },
             "promoted": promoted,
             "train_loss_history": train_info["loss_history"],
@@ -1246,6 +1591,14 @@ if os.path.exists(f"{ROOT}/logs/ledger.json"):
         _ledger = json.load(f)
     for row in _ledger:
         g = row.get("gate", {})
+        if row.get("promo_gate_skipped") or not g:
+            cs = row.get("cand_select", {})
+            print(
+                f"gen {row['gen']} | {row['action']} | promo_gate skipped | "
+                f"cand_select {cs.get('parent_pass1', float('nan'))} -> {cs.get('best_pass1', float('nan'))} | "
+                f"promoted={row.get('promoted')}"
+            )
+            continue
         print(
             f"gen {row['gen']} | {row['action']} | promo {g.get('parent_promo_pass1', float('nan')):.3f} -> "
             f"{g.get('cand_promo_pass1', float('nan')):.3f} | CI [{g.get('ci_low', float('nan')):+.3f}, "
