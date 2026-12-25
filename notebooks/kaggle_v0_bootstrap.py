@@ -208,7 +208,7 @@ CONFIG = {
     "cand_select_gate": CAND_SELECT_GATE,
 }
 with open(f"{ROOT}/run_config.json", "w") as _f:
-    json.dump(CONFIG, _f, indent=2)
+    json.dump(CONFIG, _f, indent=2, default=str)
 print("Workspace ready at:", ROOT)
 print("RUN_GENERATIONS =", RUN_GENERATIONS)
 
