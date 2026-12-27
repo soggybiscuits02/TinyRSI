@@ -1,4 +1,4 @@
-# E0 Phase 1.5 Smoke — Kaggle status (updated 2026-12-25)
+# E0 Phase 1.5 Smoke — Kaggle status (updated 2026-12-27)
 
 - **Kernel:** `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-smoke-qwen3-4b` (private, kernelId `154647103`)
   https://www.kaggle.com/code/arshmicrosoft/tinyrsi-v0-phase-1-5-e0-smoke-qwen3-4b
@@ -7,8 +7,11 @@
   pass@1, VRAM, runtime per task. Validates the harness before spending GPU-hours on the
   3-generation run.
 - **Status:** v1–v9 ended in `error`; **v10 completed cleanly** (`status=complete`,
-  563/563 canonicals, E0 results below). The full 3-gen run **v2 is running** after v1 errored
-  on a mining tuple-unpack bug (fixed; see §"3-generation run" below).
+  563/563 canonicals, E0 results below). The full 3-gen run v2 ended in `error` after
+  ~5.12 h: mining completed (19 frontier examples, 61% thinking truncation), then the first
+  LoRA training backward pass OOM'd (gradient checkpointing was silently disabled because the
+  wrapped base stayed in eval mode). Fixes are implemented and locally tested (38/38); see
+  §"3-generation run" below for the v2 evidence and v3 hardening.
 
 ## Runtime environment (observed in Kaggle logs, v10)
 
@@ -177,10 +180,17 @@ G1 still requires a statistically positive paired gain on the disjoint promo bat
 - v10 proved `563/563` on Kaggle and wrote `splits/evalplus_4tier.json` with per-task
   `ref_time_s`; local verification took 186.3 s and Kaggle's shared CPU is slower
   (e.g. `Mbpp/599` 31.75 s on Kaggle).
-- Full-run kernel is built from latest `main` and sets `RUN_CANONICAL_SELF_TEST = False`:
-  the 563-task canonical self-test is skipped (saving the repeated self-test cost), while
-  `build_evalplus_splits` still enforces the pinned `EXPECTED_MANIFEST_SHA256`
-  (`4222cf44…3256b4`). Candidates use the 300 s default per-task oracle timeout.
+- Full-run kernel sets `RUN_CANONICAL_SELF_TEST = False`: the 563-task canonical self-test
+  is skipped (saving the repeated self-test cost), while `build_evalplus_splits` still
+  enforces the pinned `EXPECTED_MANIFEST_SHA256` (`4222cf44…3256b4`).
+- **Embedded per-task timings (v3 fix):** the 563 measured v10 Kaggle `ref_time_s` values
+  (min 0.0511 s, median 0.0545 s, max 31.7472 s for `Mbpp/599`) are embedded as
+  `REF_TIME_S_BY_TASK` and applied to splits even when the self-test is skipped. Candidate
+  timeouts are therefore `max(3, min(300, 3*ref_time_s + 1.5))` per task (median 3.0 s,
+  max 96.74 s for `Mbpp/599`; 8 tasks >10 s) rather than the old 300 s default. v2 spent
+  ~900 s on 3 `TimeoutError`s in parent `cand_select` because it used the 300 s default;
+  with embedded timings those three timeouts cost ~9 s total. Missing tasks still fall back
+  to 300 s and a warning is printed.
 
 ### 4.4 Full `RUN_GENERATIONS=3` wall-clock projection
 
@@ -198,20 +208,29 @@ Measured greedy throughput on v10 Kaggle T4: `3.12 s/task` overall (`540.5/170` 
 | Gate evals (parent 43 promo + cand 43 promo + 30 anchor, 2 loads) | ~8 min (0 if `cand_select` gate blocks) |
 | Per-task verification overhead across the above evals | ~10–12 min per gen |
 
-- Expected regime (500–800 avg thinking tokens, UCB explores `k=4` then `k=8` then likely
-  `k=4`): **≈7–10 h for 3 gens**, plus E0 (~10.4 min gen + verify) and sealed audit
-  (~12–14 min for base + best over 103 tasks). This is within Kaggle's typical 12 h GPU
-  session cap, but with **thin margin**.
-- High-token regime (all thinking rollouts near the 2048 cap): the `k=8` generation alone
-  spends up to ~8.4 h in Stage B; the full 3-gen run would exceed 12 h.
-- Checkpointing caveat: atomic per-generation artifacts (`logs/ledger.json`,
-  `logs/gen*_train_info.json`, `logs/experiences.jsonl`, `adapters/gen_*`, result JSONs) are
-  written after each generation, but Cell 7 currently initializes fresh state at kernel
-  start and does not auto-load a previous ledger. A session timeout would require
-  downloading the per-gen artifacts and restoring/resuming from them (or running fewer
-  generations per session) before launching remaining gens.
+- **Projection after v2 measurements:** v2 Gen1 single-GPU mining was **281.6 min**
+  (`Stage A 779 s`, `Stage B 15,907 s ≈ 265 min` for 4×70 rollouts, `Stage C 220 s`),
+  with **171/280 (61%) thinking outputs truncated** at the 2048-token cap and only **19
+  unique frontier tasks** (`11/70`, `12/70`, `13/70`, `13/70` per rollout; 3 of the 13 in
+  rollout 4 were new). Stage C repaired `0/16` (15/16 truncated).
+- v3 uses **multi-GPU mining sharding** (one replica per visible GPU; prompts split into
+  contiguous chunks, output order preserved) and **early stopping** (a task is dropped from
+  later rollouts after its first verified win; Stage B stops at `target_examples`).
+  Early-stop removes ~16–20% of Stage B task-rollouts; with two T4s wall-clock mining
+  should be ≈1.7× faster than v2. Projected 3-gen mining: Gen1 `k=4` ≈1.8–2.0 h,
+  Gen2 `k=8` ≈3.5–4.0 h, Gen3 `k=4` ≈1.8–2.0 h; training with gradient checkpointing
+  re-enabled has not yet been timed on Kaggle (expected ~10–20 min/gen including
+  `cand_select` evals). Total projection **≈8–10 h including E0 and sealed audit** — inside
+  the 12 h T4 session cap with margin, but not guaranteed if thinking truncation rises.
+- High-token regime (all thinking rollouts near the 2048 cap) or a third non-truncated
+  `k=8` generation could still approach the 12 h cap. Checkpointing caveat remains: atomic
+  per-generation artifacts (`logs/ledger.json`, `logs/gen*_train_info.json`,
+  `logs/experiences.jsonl`, `adapters/gen_*`, result JSONs) are written after each
+  generation, but Cell 7 initializes fresh state at kernel start and does not auto-load a
+  previous ledger. A session timeout would require downloading the per-gen artifacts and
+  restoring/resuming from them (or running fewer generations per session).
 
-## 3-generation run (launched 2026-12-25; v1 error fixed → v2 running)
+## 3-generation run (launched 2026-12-25; v1/v2 errored → v3 hardening)
 
 - **Kernel:** `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b` (private, kernelId `154835226`)
   https://www.kaggle.com/code/arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b
@@ -219,8 +238,52 @@ Measured greedy throughput on v10 Kaggle T4: `3.12 s/task` overall (`540.5/170` 
   - The full-run path was exercised correctly up to mining: `RUN_CANONICAL_SELF_TEST=False` skipped the self-test with pinned manifest verified; `Split counts` and manifest matched; E0 anchor `0.733 (22/30)` / promo batch0 `0.698 (30/43)` (full-run partition is 4 × `[43,43,42,42]`, so batch0 is 43 tasks); taxonomy E0 anchor `{'AssertionError': 8}`, promo `{'AssertionError': 11, 'TypeError': 2}`.
   - **Root cause:** `AttributeError: 'list' object has no attribute 'strip'` in `extract_python_code(raw)` called from `mine_asymmetric_frontier` Stage A. `generate_batch` now returns `(decoded_list, n_tokens)` (for tok/s accounting), but all three mining stages still did `*.extend(generate_batch(...))`, inserting the tuple/list instead of the decoded strings. v10 (`RUN_GENERATIONS=0`) skipped Cell 7 entirely, so this call path was untested on Kaggle.
   - **Fix (`af37e47`):** unpack `(batch_fast, _)`, `(batch_outs, _)`, `(rep_batch, _)` at all three `generate_batch` call sites; added explicit mining diagnostics `stage_b_rollouts`, `truncated_think`, `stage_c_rollouts`, `stage_c_truncated`; added a regression test that executes `mine_asymmetric_frontier` with a tuple-returning `generate_batch` stub and truncation cases. Tests: **35/35 passing**; notebook rebuilt.
-- **v2 (source `af37e47`, version 2): `running`** — generated temp notebook with `RUN_GENERATIONS = 3` and `RUN_CANONICAL_SELF_TEST = False` (pinned manifest still enforced; default 300 s candidate oracle timeout). Poller attached (30 s interval, max 1440 polls ≈ 12 h), log file
-  `C:\Users\ez\AppData\Local\Temp\opencode\tinyrsi_1p5_e0e3_full_v2_poll.txt`.
+- **v2 (source `af37e47`, version 2): `error` after ~5.12 h, inside Generation 1 before any ledger/training artifacts were saved.**
+  - **Completed before failure:** E0 on the full-run batch partition: anchor `0.733 (22/30)`,
+    promo batch0 `0.698 (30/43)`. Gen1 UCB action `FISHER_REPAIR_OLORA`. Stage A fast pass@1
+    filter solved `130/200` dev_diag tasks in `778.9 s`, leaving 70 failed tasks. Stage B
+    completed 4 rollouts × 70 tasks in `15,906.8 s` (`265.1 min`), solving `11, 12, 13, 13`
+    per rollout; **19 unique frontier tasks** (training batch synth=19, replay=9;
+    synth_ratio=0.679, external_ratio=0.321, distinct_ratio=1.000). **Truncation was high:**
+    `truncated_think=171/280` (61.1%); Stage C repair produced `0/16` repairs with
+    `15/16` truncated (`stage_b_rollouts=280`). Total mining `281.58 min`.
+  - Parent `cand_select` pass@1 was `0.533 (32/60)`, gen time `176.4 s`, taxonomy
+    `{'AssertionError': 23, 'TimeoutError': 3, 'IndexError': 2}`; the 3 timeouts used the
+    old 300 s default and consumed ~900 s of the `1101.6 s` eval. No child promotion gate was
+    reached, so no `logs/ledger.json`, `logs/run_summary.json`, `logs/sealed_audit.json`, or
+    per-generation artifacts exist for v2. **No RSI claim can be made from v2.**
+  - **Root cause (OOM at first training backward):**
+    `OutOfMemoryError: CUDA out of memory. Tried to allocate 434.00 MiB` at
+    `train_orthogonal_lora` line 409 `loss.backward()`; GPU 0 showed 13.73 GiB allocated by
+    PyTorch / 14.18 GiB process use. Evidence: `load_base_model()` returns the model in
+    `.eval()`; Transformers 4.57.6 `GradientCheckpointingLayer.__call__` only checkpoints
+    when `self.gradient_checkpointing and self.training`. `get_peft_model()` wraps the base
+    in a `PeftModel` whose wrapper is in train mode, but the wrapped base/decoder layers
+    stayed in eval, silently disabling gradient checkpointing so every layer activation was
+    retained. `prepare_model_for_kbit_training()` never calls `.train()`.
+  - **v3 fixes (implemented; 38/38 local tests pass):**
+    1. **Training:** call `peft_model.train()` after `get_peft_model()`, assert
+       `gradient_checkpointing` layers exist and are all in training mode (fail closed),
+       use the supported `gradient_checkpointing_kwargs={"use_reentrant": False}` (removed
+       invalid `activation_checkpointing_kwargs` fallback and manual
+       `enable_input_require_grads`), drop per-step output/loss references with
+       `del out, task_loss, orth_loss, raw_loss, loss`, use
+       `optimizer.zero_grad(set_to_none=True)`, and delete the per-epoch optimizer before
+       loading a fresh base for `cand_select`.
+    2. **Mining throughput:** load one adapter/base replica per visible GPU
+       (`load_adapter_model(device_idx, parent_dir)`) and shard prompts across replicas in
+       `generate_prompts_sharded` using a bounded thread pool, contiguous chunks, and
+       per-model CUDA device contexts; tokenizer accesses are lock-guarded and output order
+       is preserved. Early-stop drops a task from later Stage B rollouts after its first
+       verified win and stops Stage B at `target_examples`; `stage_b_rollouts` counts actual
+       sampled task-rollouts, and `p_hat` is estimated from trials actually run. Diagnostic
+       stats now include `n_models`.
+    3. **Oracle timeouts:** embedded all 563 measured v10 Kaggle `ref_time_s` values into
+       `REF_TIME_S_BY_TASK` and applied them even when `RUN_CANONICAL_SELF_TEST=False`, so
+       candidate timeouts use the measured per-task schedule instead of 300 s defaults
+       (see §4.3).
+    4. **Memory hygiene:** `clear_cuda_cache()` clears every visible GPU; mining, training,
+       E0, and adapter evaluation release references before clearing.
 - **Outcome:** pending. Claim an RSI gain only if ≥1 generation is promoted with G1
   `ci_low > 0` and G2–G5 pass; record `logs/ledger.json`, `logs/run_summary.json`,
   `logs/sealed_audit.json`, and per-gen gate details when complete.
@@ -229,7 +292,7 @@ Measured greedy throughput on v10 Kaggle T4: `3.12 s/task` overall (`540.5/170` 
 
 | Result | Next Step |
 |---|---|
-| 3-gen v2 run in progress | Wait for completion, download `ledger.json`/`run_summary.json`/`sealed_audit.json` + per-gen details, verify gates from actual logs |
+| Full-run v2 ended `error` (OOM at first training backward; 61% thinking truncation; 19 frontier tasks; parent cand_select 0.533) | v3 fixes implemented; validate gradient checkpointing + 2-GPU sharded generation on Kaggle diagnostic, then relaunch full 3-gen run and download `ledger.json`/`run_summary.json`/`sealed_audit.json` |
 | Full-run v1 errored at Stage A | Fixed `generate_batch` tuple-unpack in all mining stages (`af37e47`); relaunched as v2 with truncation counters and regression test |
 | v10 complete: canonical oracle 563/563; taxonomy clean; E0 0.712/0.733 above band but 49 promo failures remain | Done: 3-gen run launched (kernel `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b`) |
 | 3-gen: any generation promotes with G1 `ci_low > 0` and G2–G5 pass | Record ledger/run_summary/sealed_audit; Phase 1.5 exit achieved; proceed toward Phase 2 |

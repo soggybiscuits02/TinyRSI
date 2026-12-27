@@ -8,6 +8,7 @@ import math
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -94,8 +95,8 @@ def test_notebook_contains_full_e0_to_e3_stack():
         "best_cand_select_pass1",
         "paired_bootstrap_delta",
         "train_orthogonal_lora",
-        "activation_checkpointing_kwargs",
-        "enable_input_require_grads",
+        "gradient_checkpointing_kwargs=gc_kwargs",
+        "peft_model.train()",
         "MetaControllerUCB",
         "sealed_final",
     ):
@@ -302,7 +303,7 @@ def test_phase_1p5_bugfix_invariants():
     source = SRC.read_text(encoding="utf-8")
     assert "evalplus==0.2.1" in source
     assert source.index("def save_json_atomic") < source.index("def build_evalplus_splits")
-    assert "rep_outs.extend(" in source
+    assert "rep_outs = generate_prompts_sharded(" in source
     assert "shutil.rmtree(out_dir)" not in source
     assert "promo_gate_skipped" in source
     assert "beat_parent_cand_select" in source
@@ -346,6 +347,85 @@ def test_error_taxonomy_buckets_failures_and_omits_passed():
     assert ns["summarize_error_taxonomy"]([{"ok": True, "err": ""}]) == {}
 
 
+def test_embedded_v10_ref_times_populate_missing_task_timeouts():
+    _, tree = _source_tree()
+    timings = _assignment_value(tree, "REF_TIME_S_BY_TASK")
+    assert len(timings) == 563 and len(set(timings)) == 563
+    assert all(isinstance(v, (int, float)) and v > 0 for v in timings.values())
+    assert timings["Mbpp/599"] == pytest.approx(31.7472)
+    assert timings["HumanEval/139"] == pytest.approx(4.9025)
+
+    ns = _exec_nodes(
+        [_function_node(tree, "_apply_known_ref_times")],
+        {"REF_TIME_S_BY_TASK": {"Mbpp/599": 31.7472}},
+    )
+    splits = {
+        "dev_diag": [
+            {"task_id": "Mbpp/599"},
+            {"task_id": "HumanEval/0", "ref_time_s": 0.25},
+            {"task_id": "Unknown"},
+        ]
+    }
+    assert ns["_apply_known_ref_times"](splits) == 1
+    rows = splits["dev_diag"]
+    assert rows[0]["ref_time_s"] == pytest.approx(31.7472)
+    assert rows[1]["ref_time_s"] == pytest.approx(0.25)
+    assert "ref_time_s" not in rows[2]
+
+
+def test_generate_prompts_sharded_preserves_order_and_uses_both_models():
+    _, tree = _source_tree()
+    nodes = [
+        _function_node(tree, "_model_device"),
+        _function_node(tree, "_generate_one_model"),
+        _function_node(tree, "_generate_one_model_inner"),
+        _function_node(tree, "generate_prompts_sharded"),
+    ]
+    fake_torch = SimpleNamespace(
+        device=lambda value: SimpleNamespace(type="cpu", value=value),
+        cuda=SimpleNamespace(is_available=lambda: False),
+    )
+
+    def fake_generate_batch(model, prompts, max_new_tokens=512, temperature=0.7, top_p=0.9, enable_thinking=False):
+        return [f"{model.name}:{p}" for p in prompts], len(prompts)
+
+    ns = _exec_nodes(
+        nodes,
+        {
+            "torch": fake_torch,
+            "DEVICE": "cuda:0",
+            "ThreadPoolExecutor": __import__("concurrent.futures", fromlist=["ThreadPoolExecutor"]).ThreadPoolExecutor,
+            "generate_batch": fake_generate_batch,
+        },
+    )
+    shard = ns["generate_prompts_sharded"]
+    models = [SimpleNamespace(name="m0", device="cpu"), SimpleNamespace(name="m1", device="cpu")]
+    prompts = ["p0", "p1", "p2", "p3", "p4"]
+    out = shard(models, prompts, batch_size=4, max_new_tokens=8, temperature=0.7, enable_thinking=True)
+    assert out == ["m0:p0", "m0:p1", "m0:p2", "m1:p3", "m1:p4"]
+    assert shard(models[:1], prompts, batch_size=2, max_new_tokens=8, temperature=0.7) == [f"m0:{p}" for p in prompts]
+    # Models without a .device attribute (e.g. PEFT wrappers) or reporting meta
+    # fall back to the first non-meta parameter device.
+    no_dev = SimpleNamespace(name="m3", parameters=lambda: [SimpleNamespace(device="cpu")])
+    assert shard(no_dev, ["p0"], batch_size=2, max_new_tokens=8, temperature=0.7) == ["m3:p0"]
+
+
+def test_training_enables_gradient_checkpointing_in_train_mode():
+    source = SRC.read_text(encoding="utf-8")
+    assert "activation_checkpointing_kwargs" not in source
+    assert "gradient_checkpointing_kwargs=gc_kwargs" in source
+    get_i = source.index("peft_model = get_peft_model(model, lora_cfg)")
+    train_i = source.index("peft_model.train()", get_i)
+    loop_i = source.index("for ep in range(epochs):", get_i)
+    assert get_i < train_i < loop_i
+    assert 'gc_layers = [m for m in peft_model.modules() if getattr(m, "gradient_checkpointing", False)]' in source
+    assert "if not gc_layers:" in source and "refusing to train" in source
+    assert "del out, task_loss, orth_loss, raw_loss, loss" in source
+    # All phases free both GPUs' cached blocks through the shared helper.
+    assert "del base_model\nclear_cuda_cache()" in source
+    assert "mining_models.clear()" in source and "clear_cuda_cache()" in source
+
+
 def test_mine_asymmetric_frontier_unpacks_generate_batch_tuple_and_tracks_truncation():
     _, tree = _source_tree()
     for node in ast.walk(tree):
@@ -383,6 +463,10 @@ def test_mine_asymmetric_frontier_unpacks_generate_batch_tuple_and_tracks_trunca
         ok = "good" in code
         return ok, "" if ok else "AssertionError: mismatch"
 
+    def fake_shard(models, prompts, batch_size, max_new_tokens, temperature, enable_thinking=False):
+        # Single-model fake path; mirrors generate_prompts_sharded output ordering.
+        return fake_generate_batch(models, prompts, max_new_tokens, temperature, enable_thinking=enable_thinking)[0]
+
     ns = _exec_nodes(
         [_function_node(tree, "mine_asymmetric_frontier")],
         {
@@ -396,22 +480,24 @@ def test_mine_asymmetric_frontier_unpacks_generate_batch_tuple_and_tracks_trunca
             "TARGET_TRAIN_EXAMPLES": 70,
             "REPAIR_TEMPLATE": "{prompt}|{bad_code}|{error}",
             "make_solve_prompt": lambda t: t["prompt"],
-            "generate_batch": fake_generate_batch,
+            "generate_prompts_sharded": fake_shard,
             "extract_python_code": fake_extract,
             "verify_evalplus": fake_verify,
         },
     )
     examples, stats, gpu_mins, info = ns["mine_asymmetric_frontier"](object(), tasks, k_rollouts=2)
 
-    assert gpu_mins >= 0.0 and info["n_tasks"] == 2 and info["fast_solved"] == 0
+    assert gpu_mins >= 0.0 and info["n_tasks"] == 2 and info["fast_solved"] == 0 and info["n_models"] == 1
+    # Early-stop drops task 1 after its rollout-1 win, so rollout 2 samples only
+    # task 2 (truncated). Stage C repairs task 2 from its rollout-1 loss.
     assert stats == {
         "fast_solved": 0,
         "frontier": 1,
         "unsolved": 1,
         "repaired": 1,
         "repair_attempts": 1,
-        "stage_b_rollouts": 4,
-        "truncated_think": 2,
+        "stage_b_rollouts": 3,
+        "truncated_think": 1,
         "stage_c_rollouts": 1,
         "stage_c_truncated": 0,
     }
@@ -419,7 +505,7 @@ def test_mine_asymmetric_frontier_unpacks_generate_batch_tuple_and_tracks_trunca
         ("think_amortized", "problem 1"),
         ("repair_amortized", "problem 2"),
     ]
-    assert examples[0]["weight"] == pytest.approx(2.0)
+    assert examples[0]["weight"] == pytest.approx(1.0)
     assert examples[1]["weight"] == pytest.approx(1.5)
     assert "good_solution" in examples[0]["completion"]
     assert "good_repair" in examples[1]["completion"]

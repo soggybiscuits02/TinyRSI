@@ -31,7 +31,7 @@ and were rolled back; sealed audit delta = 0.0 (no promoted adapters). Per the e
 this is a **documented refutation** — see `experiments/e0e3_kaggle_2026-12-24.md`. The governance
 gate correctly blocked all unverified candidates; no empirical RSI gain is claimed.
 
-## Phase 1.5 — Signal Calibration (v0.1.5) 🔧 *harness hardened; E0 smoke v10 passed — 3-gen run in progress*
+## Phase 1.5 — Signal Calibration (v0.1.5) 🔧 *harness hardened; E0 smoke v10 passed; v2 OOM fixed — v3 validation/relaunch*
 
 - [x] EvalPlus splits (evalplus 0.2.1 pinned): mbppplus (399) + humanevalplus (164) = 563 disjoint tasks
   (dev_diag=200, cand_select=60, anchor=30, promo_gate=170, sealed_final=103 remainder)
@@ -68,8 +68,14 @@ routing can be validated.
 - Next: 3-gen kernel `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b` (kernelId `154835226`)
   launched from `fb9569c` with `RUN_CANONICAL_SELF_TEST=False`; v1 errored in Generation 1 on a
   `generate_batch` tuple-unpack bug in `mine_asymmetric_frontier` (fixed in `af37e47`, 35/35
-  tests, mining truncation counters added); **v2 running** from `af37e47`. See
-  `experiments/e0e3_1p5_smoke_e0.md` for diagnostics, v1 error detail, and wall-clock budget.
+  tests, mining truncation counters added); **v2 ended `error`** after ~5.12 h during the
+  first training backward: gradient checkpointing was silently disabled because the wrapped
+  base stayed in eval mode (OOM at `loss.backward()`). v2 had already completed mining
+  (19 unique frontier tasks, 171/280 thinking outputs truncated, 0/16 repairs) and parent
+  `cand_select` `0.533 (32/60)`; no RSI claim. v3 fixes `peft_model.train()`/GC fail-closed
+  guard, 2-GPU mining sharding, per-task early-stop, and embedded v10 `ref_time_s` timings
+  (38/38 tests passing); see `experiments/e0e3_1p5_smoke_e0.md` for v2 evidence and the
+  wall-clock budget.
 
 
 ## Phase 2 — ARDIV + Multi-Adapter Routing (v0.2)

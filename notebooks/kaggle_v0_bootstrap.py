@@ -63,7 +63,9 @@ import platform
 import random
 import re
 import shutil
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -319,6 +321,575 @@ def _promo_batch_sizes(total, n_batches):
 
 EXPECTED_MANIFEST_SHA256 = "4222cf4430b8870194ffcfb8d023e46f797c7629e7e6e2cb9c2a27f75b3256b4"
 
+# Measured canonical runtime (seconds) for all 563 EvalPlus 0.2.1 tasks on
+# Kaggle CPU, captured by the clean v10 canonical self-test. Embedded so
+# RUN_CANONICAL_SELF_TEST=False still gets per-task oracle timeouts.
+REF_TIME_S_BY_TASK = {
+    'HumanEval/0': 0.061,
+    'HumanEval/1': 0.0683,
+    'HumanEval/10': 0.0662,
+    'HumanEval/100': 0.1456,
+    'HumanEval/101': 0.0568,
+    'HumanEval/102': 0.055,
+    'HumanEval/103': 0.0552,
+    'HumanEval/104': 0.0821,
+    'HumanEval/105': 0.0641,
+    'HumanEval/106': 0.058,
+    'HumanEval/107': 0.0684,
+    'HumanEval/108': 0.0836,
+    'HumanEval/109': 0.061,
+    'HumanEval/11': 0.0579,
+    'HumanEval/110': 0.0643,
+    'HumanEval/111': 0.0582,
+    'HumanEval/112': 0.0568,
+    'HumanEval/113': 0.0714,
+    'HumanEval/114': 0.0644,
+    'HumanEval/115': 0.0671,
+    'HumanEval/116': 0.1053,
+    'HumanEval/117': 0.0592,
+    'HumanEval/118': 0.0573,
+    'HumanEval/119': 0.0579,
+    'HumanEval/12': 0.0601,
+    'HumanEval/120': 0.0624,
+    'HumanEval/121': 0.0604,
+    'HumanEval/122': 0.0659,
+    'HumanEval/123': 0.0565,
+    'HumanEval/124': 0.0558,
+    'HumanEval/125': 0.0563,
+    'HumanEval/126': 0.0632,
+    'HumanEval/127': 0.0759,
+    'HumanEval/128': 0.0619,
+    'HumanEval/129': 0.0558,
+    'HumanEval/13': 0.0565,
+    'HumanEval/130': 1.918,
+    'HumanEval/131': 0.054,
+    'HumanEval/132': 0.0723,
+    'HumanEval/133': 0.0639,
+    'HumanEval/134': 0.0558,
+    'HumanEval/135': 0.074,
+    'HumanEval/136': 0.066,
+    'HumanEval/137': 0.0571,
+    'HumanEval/138': 0.0536,
+    'HumanEval/139': 4.9025,
+    'HumanEval/14': 0.0612,
+    'HumanEval/140': 0.0594,
+    'HumanEval/141': 0.0614,
+    'HumanEval/142': 0.0708,
+    'HumanEval/143': 0.0598,
+    'HumanEval/144': 0.0563,
+    'HumanEval/145': 0.0776,
+    'HumanEval/146': 0.0622,
+    'HumanEval/147': 0.0535,
+    'HumanEval/148': 0.0573,
+    'HumanEval/149': 0.0614,
+    'HumanEval/15': 2.7663,
+    'HumanEval/150': 0.0575,
+    'HumanEval/151': 0.0804,
+    'HumanEval/152': 0.0638,
+    'HumanEval/153': 0.054,
+    'HumanEval/154': 0.0638,
+    'HumanEval/155': 0.0529,
+    'HumanEval/156': 0.0575,
+    'HumanEval/157': 0.0554,
+    'HumanEval/158': 0.061,
+    'HumanEval/159': 0.0545,
+    'HumanEval/16': 0.0551,
+    'HumanEval/160': 0.0611,
+    'HumanEval/161': 0.0585,
+    'HumanEval/162': 0.057,
+    'HumanEval/163': 0.0551,
+    'HumanEval/17': 0.0553,
+    'HumanEval/18': 0.0566,
+    'HumanEval/19': 0.0531,
+    'HumanEval/2': 0.0564,
+    'HumanEval/20': 0.0662,
+    'HumanEval/21': 0.0646,
+    'HumanEval/22': 0.0749,
+    'HumanEval/23': 0.0558,
+    'HumanEval/24': 0.1194,
+    'HumanEval/25': 0.2077,
+    'HumanEval/26': 0.0647,
+    'HumanEval/27': 0.0612,
+    'HumanEval/28': 0.0623,
+    'HumanEval/29': 0.0588,
+    'HumanEval/3': 0.063,
+    'HumanEval/30': 0.0628,
+    'HumanEval/31': 0.1177,
+    'HumanEval/32': 0.2118,
+    'HumanEval/33': 0.0656,
+    'HumanEval/34': 0.0619,
+    'HumanEval/35': 0.0646,
+    'HumanEval/36': 1.8445,
+    'HumanEval/37': 0.0615,
+    'HumanEval/38': 0.0679,
+    'HumanEval/39': 0.0542,
+    'HumanEval/4': 0.0616,
+    'HumanEval/40': 0.0878,
+    'HumanEval/41': 0.0519,
+    'HumanEval/42': 0.0616,
+    'HumanEval/43': 0.0735,
+    'HumanEval/44': 0.0541,
+    'HumanEval/45': 0.066,
+    'HumanEval/46': 0.0554,
+    'HumanEval/47': 0.0645,
+    'HumanEval/48': 0.0552,
+    'HumanEval/49': 0.0588,
+    'HumanEval/5': 0.0536,
+    'HumanEval/50': 0.0637,
+    'HumanEval/51': 0.0576,
+    'HumanEval/52': 0.0549,
+    'HumanEval/53': 0.056,
+    'HumanEval/54': 0.0594,
+    'HumanEval/55': 0.0527,
+    'HumanEval/56': 0.056,
+    'HumanEval/57': 0.0618,
+    'HumanEval/58': 0.0651,
+    'HumanEval/59': 2.4305,
+    'HumanEval/6': 0.053,
+    'HumanEval/60': 0.0527,
+    'HumanEval/61': 0.0596,
+    'HumanEval/62': 0.0641,
+    'HumanEval/63': 0.0525,
+    'HumanEval/64': 0.0586,
+    'HumanEval/65': 0.0556,
+    'HumanEval/66': 0.0636,
+    'HumanEval/67': 0.0545,
+    'HumanEval/68': 0.0638,
+    'HumanEval/69': 0.0754,
+    'HumanEval/7': 0.0569,
+    'HumanEval/70': 0.0598,
+    'HumanEval/71': 0.0571,
+    'HumanEval/72': 0.0587,
+    'HumanEval/73': 0.0758,
+    'HumanEval/74': 0.0642,
+    'HumanEval/75': 0.0532,
+    'HumanEval/76': 0.0547,
+    'HumanEval/77': 0.0527,
+    'HumanEval/78': 0.0625,
+    'HumanEval/79': 0.0523,
+    'HumanEval/8': 0.0625,
+    'HumanEval/80': 0.0579,
+    'HumanEval/81': 0.0694,
+    'HumanEval/82': 0.0554,
+    'HumanEval/83': 1.5735,
+    'HumanEval/84': 0.0631,
+    'HumanEval/85': 0.0615,
+    'HumanEval/86': 0.0636,
+    'HumanEval/87': 0.0553,
+    'HumanEval/88': 0.0614,
+    'HumanEval/89': 0.0641,
+    'HumanEval/9': 0.066,
+    'HumanEval/90': 0.0589,
+    'HumanEval/91': 0.0568,
+    'HumanEval/92': 0.058,
+    'HumanEval/93': 0.0845,
+    'HumanEval/94': 1.8296,
+    'HumanEval/95': 0.0578,
+    'HumanEval/96': 0.1043,
+    'HumanEval/97': 0.0559,
+    'HumanEval/98': 0.0594,
+    'HumanEval/99': 0.0553,
+    'Mbpp/100': 0.0668,
+    'Mbpp/101': 0.0527,
+    'Mbpp/102': 0.0536,
+    'Mbpp/103': 0.0522,
+    'Mbpp/104': 0.0536,
+    'Mbpp/105': 0.054,
+    'Mbpp/106': 0.0539,
+    'Mbpp/108': 0.0534,
+    'Mbpp/109': 0.0526,
+    'Mbpp/11': 0.0522,
+    'Mbpp/111': 0.0569,
+    'Mbpp/113': 0.0531,
+    'Mbpp/115': 0.0531,
+    'Mbpp/116': 0.0525,
+    'Mbpp/117': 0.0557,
+    'Mbpp/118': 0.0525,
+    'Mbpp/119': 0.0519,
+    'Mbpp/12': 0.0566,
+    'Mbpp/120': 0.0544,
+    'Mbpp/123': 3.4051,
+    'Mbpp/124': 0.0538,
+    'Mbpp/125': 0.053,
+    'Mbpp/126': 0.062,
+    'Mbpp/127': 0.0518,
+    'Mbpp/128': 0.0522,
+    'Mbpp/129': 0.0545,
+    'Mbpp/130': 0.0558,
+    'Mbpp/131': 0.0564,
+    'Mbpp/132': 0.0543,
+    'Mbpp/133': 0.0525,
+    'Mbpp/135': 0.0539,
+    'Mbpp/137': 0.0534,
+    'Mbpp/138': 0.0515,
+    'Mbpp/139': 0.0514,
+    'Mbpp/14': 0.0516,
+    'Mbpp/140': 0.0549,
+    'Mbpp/141': 0.0555,
+    'Mbpp/142': 0.0536,
+    'Mbpp/143': 0.0581,
+    'Mbpp/145': 0.0524,
+    'Mbpp/16': 0.0526,
+    'Mbpp/160': 0.0558,
+    'Mbpp/161': 0.0545,
+    'Mbpp/162': 0.5934,
+    'Mbpp/164': 0.0523,
+    'Mbpp/165': 0.055,
+    'Mbpp/166': 0.0588,
+    'Mbpp/167': 0.0532,
+    'Mbpp/168': 0.0532,
+    'Mbpp/17': 0.0547,
+    'Mbpp/170': 0.0547,
+    'Mbpp/171': 0.052,
+    'Mbpp/172': 0.0536,
+    'Mbpp/18': 0.0513,
+    'Mbpp/19': 0.0572,
+    'Mbpp/2': 0.0537,
+    'Mbpp/20': 0.0523,
+    'Mbpp/222': 0.0544,
+    'Mbpp/223': 0.054,
+    'Mbpp/224': 0.0546,
+    'Mbpp/226': 0.0531,
+    'Mbpp/227': 0.054,
+    'Mbpp/229': 0.0528,
+    'Mbpp/230': 0.0529,
+    'Mbpp/232': 0.0528,
+    'Mbpp/233': 0.052,
+    'Mbpp/234': 0.052,
+    'Mbpp/235': 0.0521,
+    'Mbpp/237': 0.055,
+    'Mbpp/238': 0.0537,
+    'Mbpp/239': 0.1361,
+    'Mbpp/240': 0.0534,
+    'Mbpp/242': 0.0525,
+    'Mbpp/244': 0.0524,
+    'Mbpp/245': 0.0557,
+    'Mbpp/247': 0.1386,
+    'Mbpp/249': 0.0527,
+    'Mbpp/250': 0.054,
+    'Mbpp/251': 0.0552,
+    'Mbpp/252': 0.0529,
+    'Mbpp/253': 0.0566,
+    'Mbpp/255': 2.9579,
+    'Mbpp/256': 0.2099,
+    'Mbpp/257': 0.0535,
+    'Mbpp/259': 0.056,
+    'Mbpp/260': 0.0609,
+    'Mbpp/261': 0.052,
+    'Mbpp/262': 0.0652,
+    'Mbpp/264': 0.0527,
+    'Mbpp/265': 0.054,
+    'Mbpp/266': 0.0522,
+    'Mbpp/267': 0.0522,
+    'Mbpp/268': 0.0526,
+    'Mbpp/269': 0.0535,
+    'Mbpp/270': 0.0537,
+    'Mbpp/271': 4.4622,
+    'Mbpp/272': 0.0582,
+    'Mbpp/273': 0.0544,
+    'Mbpp/274': 0.0533,
+    'Mbpp/276': 0.0547,
+    'Mbpp/277': 0.0533,
+    'Mbpp/278': 0.0663,
+    'Mbpp/279': 0.0525,
+    'Mbpp/280': 0.0543,
+    'Mbpp/281': 0.0525,
+    'Mbpp/282': 0.0533,
+    'Mbpp/283': 0.0529,
+    'Mbpp/284': 0.0535,
+    'Mbpp/285': 0.0524,
+    'Mbpp/286': 0.0536,
+    'Mbpp/287': 0.054,
+    'Mbpp/290': 0.0551,
+    'Mbpp/292': 0.0528,
+    'Mbpp/293': 0.0527,
+    'Mbpp/294': 0.0574,
+    'Mbpp/295': 0.0539,
+    'Mbpp/296': 0.0538,
+    'Mbpp/297': 0.0564,
+    'Mbpp/299': 0.0541,
+    'Mbpp/3': 0.0535,
+    'Mbpp/300': 1.6615,
+    'Mbpp/301': 0.1043,
+    'Mbpp/305': 0.0539,
+    'Mbpp/306': 0.0534,
+    'Mbpp/308': 0.0537,
+    'Mbpp/309': 0.0516,
+    'Mbpp/310': 0.0528,
+    'Mbpp/311': 0.0529,
+    'Mbpp/312': 0.052,
+    'Mbpp/388': 0.0528,
+    'Mbpp/389': 2.0094,
+    'Mbpp/390': 0.0553,
+    'Mbpp/391': 0.0527,
+    'Mbpp/392': 4.411,
+    'Mbpp/394': 0.0652,
+    'Mbpp/395': 0.0543,
+    'Mbpp/396': 0.0548,
+    'Mbpp/397': 0.0531,
+    'Mbpp/398': 0.0554,
+    'Mbpp/4': 0.0531,
+    'Mbpp/400': 0.0551,
+    'Mbpp/404': 0.0521,
+    'Mbpp/405': 0.0548,
+    'Mbpp/406': 0.0521,
+    'Mbpp/407': 0.0525,
+    'Mbpp/409': 0.0546,
+    'Mbpp/410': 0.0547,
+    'Mbpp/412': 0.0537,
+    'Mbpp/413': 0.0543,
+    'Mbpp/414': 0.053,
+    'Mbpp/415': 0.0551,
+    'Mbpp/418': 0.0554,
+    'Mbpp/419': 0.0523,
+    'Mbpp/420': 0.0526,
+    'Mbpp/421': 0.0532,
+    'Mbpp/422': 0.0539,
+    'Mbpp/424': 0.0534,
+    'Mbpp/425': 0.0562,
+    'Mbpp/426': 0.0535,
+    'Mbpp/427': 0.0543,
+    'Mbpp/428': 0.0544,
+    'Mbpp/429': 0.0544,
+    'Mbpp/430': 0.0518,
+    'Mbpp/431': 0.054,
+    'Mbpp/432': 0.0541,
+    'Mbpp/433': 0.0541,
+    'Mbpp/435': 0.0529,
+    'Mbpp/436': 0.0526,
+    'Mbpp/437': 0.0541,
+    'Mbpp/438': 0.0561,
+    'Mbpp/439': 0.0554,
+    'Mbpp/440': 0.0514,
+    'Mbpp/441': 0.0533,
+    'Mbpp/442': 0.0539,
+    'Mbpp/445': 0.0549,
+    'Mbpp/446': 0.0556,
+    'Mbpp/447': 0.0525,
+    'Mbpp/448': 0.0547,
+    'Mbpp/450': 0.0573,
+    'Mbpp/451': 0.0532,
+    'Mbpp/453': 0.5191,
+    'Mbpp/454': 0.0517,
+    'Mbpp/455': 0.0526,
+    'Mbpp/456': 0.0531,
+    'Mbpp/457': 0.055,
+    'Mbpp/458': 0.0528,
+    'Mbpp/459': 0.0542,
+    'Mbpp/460': 0.0559,
+    'Mbpp/461': 0.0526,
+    'Mbpp/462': 0.0578,
+    'Mbpp/463': 0.0532,
+    'Mbpp/465': 0.0537,
+    'Mbpp/468': 0.0538,
+    'Mbpp/470': 0.0534,
+    'Mbpp/471': 0.0524,
+    'Mbpp/472': 0.0524,
+    'Mbpp/473': 0.056,
+    'Mbpp/474': 0.0522,
+    'Mbpp/475': 0.054,
+    'Mbpp/476': 0.052,
+    'Mbpp/477': 0.0511,
+    'Mbpp/478': 0.056,
+    'Mbpp/479': 0.0526,
+    'Mbpp/554': 0.0533,
+    'Mbpp/555': 0.0528,
+    'Mbpp/556': 0.0539,
+    'Mbpp/557': 0.0529,
+    'Mbpp/558': 0.0544,
+    'Mbpp/559': 0.0581,
+    'Mbpp/56': 0.0531,
+    'Mbpp/560': 0.0523,
+    'Mbpp/562': 0.0588,
+    'Mbpp/563': 0.0518,
+    'Mbpp/564': 0.0542,
+    'Mbpp/565': 0.0536,
+    'Mbpp/566': 0.0539,
+    'Mbpp/567': 0.0533,
+    'Mbpp/568': 0.0567,
+    'Mbpp/569': 0.0534,
+    'Mbpp/57': 0.0534,
+    'Mbpp/572': 0.0544,
+    'Mbpp/573': 0.0547,
+    'Mbpp/574': 0.0515,
+    'Mbpp/576': 0.0538,
+    'Mbpp/577': 0.0541,
+    'Mbpp/578': 0.0556,
+    'Mbpp/579': 0.0553,
+    'Mbpp/58': 0.0536,
+    'Mbpp/580': 0.0566,
+    'Mbpp/581': 0.054,
+    'Mbpp/582': 0.0515,
+    'Mbpp/583': 1.0914,
+    'Mbpp/585': 0.0552,
+    'Mbpp/586': 0.0644,
+    'Mbpp/587': 0.0539,
+    'Mbpp/588': 0.0545,
+    'Mbpp/589': 1.8867,
+    'Mbpp/59': 0.0543,
+    'Mbpp/590': 0.0539,
+    'Mbpp/591': 0.0546,
+    'Mbpp/592': 2.9008,
+    'Mbpp/593': 0.0522,
+    'Mbpp/594': 0.0542,
+    'Mbpp/595': 0.0541,
+    'Mbpp/596': 0.0567,
+    'Mbpp/597': 0.0534,
+    'Mbpp/598': 0.0518,
+    'Mbpp/599': 31.7472,
+    'Mbpp/6': 0.0524,
+    'Mbpp/600': 0.0527,
+    'Mbpp/602': 0.0521,
+    'Mbpp/603': 3.9156,
+    'Mbpp/604': 0.0542,
+    'Mbpp/605': 0.1374,
+    'Mbpp/606': 0.052,
+    'Mbpp/607': 0.0555,
+    'Mbpp/608': 0.0842,
+    'Mbpp/61': 0.054,
+    'Mbpp/610': 0.0523,
+    'Mbpp/611': 0.0537,
+    'Mbpp/612': 0.0566,
+    'Mbpp/614': 0.0542,
+    'Mbpp/615': 0.0551,
+    'Mbpp/616': 0.0576,
+    'Mbpp/618': 0.0527,
+    'Mbpp/619': 0.0524,
+    'Mbpp/62': 0.0537,
+    'Mbpp/620': 0.055,
+    'Mbpp/622': 0.0553,
+    'Mbpp/623': 0.0519,
+    'Mbpp/624': 0.0542,
+    'Mbpp/626': 0.053,
+    'Mbpp/628': 0.0559,
+    'Mbpp/629': 0.0536,
+    'Mbpp/63': 0.0545,
+    'Mbpp/630': 0.459,
+    'Mbpp/631': 0.0551,
+    'Mbpp/632': 0.0542,
+    'Mbpp/633': 0.0546,
+    'Mbpp/635': 0.0539,
+    'Mbpp/637': 0.0523,
+    'Mbpp/638': 0.0533,
+    'Mbpp/639': 0.0527,
+    'Mbpp/64': 0.0553,
+    'Mbpp/640': 0.0521,
+    'Mbpp/641': 0.0517,
+    'Mbpp/643': 0.0606,
+    'Mbpp/644': 0.0536,
+    'Mbpp/65': 0.0604,
+    'Mbpp/66': 0.0539,
+    'Mbpp/67': 0.0792,
+    'Mbpp/68': 0.0577,
+    'Mbpp/69': 0.0546,
+    'Mbpp/7': 0.0532,
+    'Mbpp/70': 0.0535,
+    'Mbpp/71': 0.0537,
+    'Mbpp/72': 0.0528,
+    'Mbpp/720': 0.0545,
+    'Mbpp/721': 0.0559,
+    'Mbpp/722': 0.0569,
+    'Mbpp/723': 0.0544,
+    'Mbpp/724': 0.0619,
+    'Mbpp/725': 0.0523,
+    'Mbpp/726': 0.0538,
+    'Mbpp/728': 0.0563,
+    'Mbpp/730': 0.0524,
+    'Mbpp/731': 0.0534,
+    'Mbpp/732': 0.0529,
+    'Mbpp/733': 0.0519,
+    'Mbpp/734': 0.0521,
+    'Mbpp/735': 0.0529,
+    'Mbpp/736': 0.0525,
+    'Mbpp/737': 0.0527,
+    'Mbpp/739': 0.0519,
+    'Mbpp/74': 0.0529,
+    'Mbpp/740': 0.0521,
+    'Mbpp/741': 0.0517,
+    'Mbpp/742': 0.0557,
+    'Mbpp/743': 0.0523,
+    'Mbpp/744': 0.0546,
+    'Mbpp/745': 0.198,
+    'Mbpp/746': 0.0536,
+    'Mbpp/748': 0.0548,
+    'Mbpp/749': 0.0557,
+    'Mbpp/75': 0.0555,
+    'Mbpp/750': 0.0547,
+    'Mbpp/751': 0.0536,
+    'Mbpp/752': 0.0548,
+    'Mbpp/753': 0.0531,
+    'Mbpp/754': 0.0541,
+    'Mbpp/755': 0.0535,
+    'Mbpp/757': 0.0646,
+    'Mbpp/758': 0.0544,
+    'Mbpp/759': 0.0542,
+    'Mbpp/760': 0.0555,
+    'Mbpp/762': 0.0536,
+    'Mbpp/763': 0.0531,
+    'Mbpp/764': 0.0529,
+    'Mbpp/765': 0.0527,
+    'Mbpp/766': 0.0531,
+    'Mbpp/767': 0.0558,
+    'Mbpp/769': 0.0531,
+    'Mbpp/77': 0.0532,
+    'Mbpp/770': 0.0662,
+    'Mbpp/771': 0.0526,
+    'Mbpp/772': 0.0537,
+    'Mbpp/773': 0.0541,
+    'Mbpp/775': 0.053,
+    'Mbpp/777': 0.0625,
+    'Mbpp/778': 0.0548,
+    'Mbpp/780': 0.055,
+    'Mbpp/781': 0.0671,
+    'Mbpp/782': 0.0562,
+    'Mbpp/783': 0.0543,
+    'Mbpp/784': 0.0522,
+    'Mbpp/785': 0.0532,
+    'Mbpp/786': 0.055,
+    'Mbpp/787': 0.0511,
+    'Mbpp/788': 0.0527,
+    'Mbpp/79': 0.0515,
+    'Mbpp/790': 0.0547,
+    'Mbpp/791': 0.0553,
+    'Mbpp/792': 0.0602,
+    'Mbpp/793': 0.0531,
+    'Mbpp/794': 0.0557,
+    'Mbpp/796': 0.0536,
+    'Mbpp/797': 0.0529,
+    'Mbpp/798': 0.0522,
+    'Mbpp/799': 0.0532,
+    'Mbpp/8': 0.055,
+    'Mbpp/80': 0.0525,
+    'Mbpp/800': 0.0519,
+    'Mbpp/801': 0.0528,
+    'Mbpp/803': 0.0514,
+    'Mbpp/804': 0.0518,
+    'Mbpp/805': 0.0594,
+    'Mbpp/806': 0.0534,
+    'Mbpp/807': 0.0528,
+    'Mbpp/808': 0.0525,
+    'Mbpp/809': 0.0537,
+    'Mbpp/82': 0.0552,
+    'Mbpp/83': 0.0521,
+    'Mbpp/84': 1.842,
+    'Mbpp/85': 0.0517,
+    'Mbpp/86': 0.0524,
+    'Mbpp/87': 0.0561,
+    'Mbpp/88': 0.0532,
+    'Mbpp/89': 0.0519,
+    'Mbpp/9': 0.0566,
+    'Mbpp/90': 0.0524,
+    'Mbpp/91': 0.0521,
+    'Mbpp/92': 0.052,
+    'Mbpp/93': 0.0522,
+    'Mbpp/94': 0.0553,
+    'Mbpp/95': 0.0552,
+    'Mbpp/96': 0.1587,
+    'Mbpp/97': 0.06,
+    'Mbpp/98': 0.052,
+    'Mbpp/99': 0.0528,
+}
+
 
 def _as_input_list(value):
     """EvalPlus 0.2.1 ships Mbpp/793 with plus_input={} (malformed); official
@@ -353,6 +924,22 @@ def _split_manifest(splits, seed):
     }
 
 
+def _apply_known_ref_times(splits):
+    """Populate missing ref_time_s from the embedded v10 Kaggle timing table.
+
+    Canonical self-test (when enabled) still measures fresh timings and overwrites
+    these afterwards; full runs with RUN_CANONICAL_SELF_TEST=False keep the
+    measured v10 values instead of falling back to the 300 s default timeout.
+    """
+    applied = 0
+    for rows in splits.values():
+        for task in rows:
+            if task.get("ref_time_s") is None and task["task_id"] in REF_TIME_S_BY_TASK:
+                task["ref_time_s"] = REF_TIME_S_BY_TASK[task["task_id"]]
+                applied += 1
+    return applied
+
+
 def build_evalplus_splits(seed=SEED):
     """Build disjoint 4-tier + anchor splits from mbppplus + humanevalplus.
 
@@ -366,6 +953,7 @@ def build_evalplus_splits(seed=SEED):
         splits = load_json_file(split_path)
         meta = _split_manifest(splits, seed)
         if meta["manifest_sha256"] == EXPECTED_MANIFEST_SHA256:
+            _apply_known_ref_times(splits)
             save_json_atomic(f"{ROOT}/splits/manifest.json", meta)
             _check_disjoint(splits)
             return splits, meta
@@ -400,6 +988,7 @@ def build_evalplus_splits(seed=SEED):
         "sealed_final": items[DEV_DIAG_SIZE + CAND_SELECT_SIZE + ANCHOR_SIZE + PROMO_GATE_SIZE:],
     }
     _check_disjoint(splits)
+    _apply_known_ref_times(splits)
     meta = _split_manifest(splits, seed)
     assert meta["manifest_sha256"] == EXPECTED_MANIFEST_SHA256, (
         "EvalPlus split manifest mismatch: expected evalplus==0.2.1 563-task splits "
@@ -745,7 +1334,12 @@ else:
         "Canonical oracle self-test skipped (RUN_CANONICAL_SELF_TEST=False); "
         f"pinned manifest verified: {MANIFEST['manifest_sha256']}"
     )
-    print("Using default per-task oracle timeout 300s (no ref_time_s measurements on this kernel).")
+    _n_ref = sum(1 for _rows in SPLITS.values() for _t in _rows if _t.get("ref_time_s") is not None)
+    _n_all = sum(len(_rows) for _rows in SPLITS.values())
+    if _n_ref == _n_all:
+        print(f"Using embedded v10 Kaggle ref_time_s for per-task oracle timeouts ({_n_ref}/{_n_all} tasks).")
+    else:
+        print(f"WARNING: ref_time_s present for {_n_ref}/{_n_all} tasks; missing tasks use 300s default timeout.")
 
 # %% Cell 4: Load 4-Bit Base Kernel (NF4 + FP16 + SDPA, Kaggle T4/P100 Safe)
 from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
@@ -764,10 +1358,25 @@ if tokenizer.pad_token is None:
     tokenizer.pad_token = tokenizer.eos_token
 
 
-def load_base_model():
+def clear_cuda_cache():
+    """Release Python references and cached blocks on every visible GPU."""
+    gc.collect()
+    for _dev_idx in range(torch.cuda.device_count()):
+        with torch.cuda.device(_dev_idx):
+            torch.cuda.empty_cache()
+
+
+def cuda_mem_mb(device_idx=0):
+    return (
+        round(torch.cuda.memory_allocated(device_idx) / 1e6, 1),
+        round(torch.cuda.memory_reserved(device_idx) / 1e6, 1),
+    )
+
+
+def load_base_model(device_idx=0):
     kwargs = dict(
         quantization_config=bnb_config,
-        device_map={"": 0},
+        device_map={"": int(device_idx)},
         attn_implementation=ATTENTION,
         trust_remote_code=True,
     )
@@ -779,6 +1388,11 @@ def load_base_model():
     model.config.use_cache = True
     model.eval()
     return model
+
+
+def load_adapter_model(device_idx=0, adapter_dir=None):
+    base = load_base_model(device_idx)
+    return PeftModel.from_pretrained(base, adapter_dir) if adapter_dir else base
 
 
 _t_load = time.time()
@@ -840,14 +1454,33 @@ def make_solve_prompt(task):
     )
 
 
+_TOKENIZER_LOCK = threading.Lock()
+
+
+def _model_device(model):
+    if model is not None:
+        dev = getattr(model, "device", None)
+        if dev is not None and str(dev) != "meta":
+            return torch.device(dev)
+        try:
+            for param in model.parameters():
+                if param.device.type != "meta":
+                    return torch.device(param.device)
+        except Exception:
+            pass
+    return torch.device(DEVICE)
+
+
 @torch.inference_mode()
 def generate_batch(model, prompts, max_new_tokens=512, temperature=0.7, top_p=TOP_P, enable_thinking=False):
+    device = _model_device(model)
     model.eval()
-    tokenizer.padding_side = "left"
-    formatted = [_chat_template(p, enable_thinking=enable_thinking) for p in prompts]
-    inputs = tokenizer(
-        formatted, return_tensors="pt", padding=True, truncation=True, max_length=MAX_SEQ_LEN
-    ).to(DEVICE)
+    with _TOKENIZER_LOCK:
+        tokenizer.padding_side = "left"
+        formatted = [_chat_template(p, enable_thinking=enable_thinking) for p in prompts]
+        inputs = tokenizer(
+            formatted, return_tensors="pt", padding=True, truncation=True, max_length=MAX_SEQ_LEN
+        ).to(device)
     do_sample = temperature > 0.0
     gen_kwargs = dict(
         max_new_tokens=max_new_tokens,
@@ -858,9 +1491,69 @@ def generate_batch(model, prompts, max_new_tokens=512, temperature=0.7, top_p=TO
         gen_kwargs.update(temperature=temperature, top_p=top_p)
     out = model.generate(**inputs, **gen_kwargs)
     gen_tokens = out[:, inputs["input_ids"].shape[1]:]
-    decoded = tokenizer.batch_decode(gen_tokens, skip_special_tokens=True)
+    with _TOKENIZER_LOCK:
+        decoded = tokenizer.batch_decode(gen_tokens, skip_special_tokens=True)
     n_tokens = int((gen_tokens != tokenizer.pad_token_id).sum().item())
     return decoded, n_tokens
+
+
+def _generate_one_model(model, prompts, batch_size, max_new_tokens, temperature, enable_thinking):
+    dev = _model_device(model)
+    ctx = torch.cuda.device(dev) if dev.type == "cuda" and torch.cuda.is_available() else None
+    if ctx is not None:
+        with ctx:
+            return _generate_one_model_inner(model, prompts, batch_size, max_new_tokens, temperature, enable_thinking)
+    return _generate_one_model_inner(model, prompts, batch_size, max_new_tokens, temperature, enable_thinking)
+
+
+def _generate_one_model_inner(model, prompts, batch_size, max_new_tokens, temperature, enable_thinking):
+    outs = []
+    for i in range(0, len(prompts), batch_size):
+        batch_outs, _ = generate_batch(
+            model, prompts[i:i + batch_size], max_new_tokens=max_new_tokens,
+            temperature=temperature, enable_thinking=enable_thinking,
+        )
+        outs.extend(batch_outs)
+    return outs
+
+
+def generate_prompts_sharded(models, prompts, batch_size, max_new_tokens, temperature, enable_thinking=False):
+    """Generate prompts with one model per GPU, splitting prompts into contiguous chunks.
+
+    Output order matches the input prompt order. With a single model this is a
+    plain batched generation loop; with two T4s each GPU runs its own replica
+    concurrently so high-token thinking rollouts roughly double throughput.
+    """
+    if not prompts:
+        return []
+    if not isinstance(models, (list, tuple)):
+        models = [models]
+    models = list(models)
+    if not models:
+        raise ValueError("generate_prompts_sharded requires at least one model")
+    if len(models) == 1 or len(prompts) == 1:
+        return _generate_one_model(
+            models[0], prompts, batch_size, max_new_tokens, temperature, enable_thinking
+        )
+    n = min(len(models), len(prompts))
+    base, rem = divmod(len(prompts), n)
+    chunks, start = [], 0
+    for idx in range(n):
+        size = base + (1 if idx < rem else 0)
+        chunks.append(prompts[start:start + size])
+        start += size
+
+    def _run(idx):
+        return _generate_one_model(
+            models[idx], chunks[idx], batch_size, max_new_tokens, temperature, enable_thinking
+        )
+
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        parts = list(pool.map(_run, range(n)))
+    outs = []
+    for part in parts:
+        outs.extend(part)
+    return outs
 
 
 def summarize_error_taxonomy(details):
@@ -947,31 +1640,37 @@ def eval_with_adapter(adapter_dir, jobs, enable_thinking=False):
     finally:
         del model
         del base
-        gc.collect()
-        torch.cuda.empty_cache()
+        clear_cuda_cache()
     return results
 
 
-def mine_asymmetric_frontier(model, tasks, k_rollouts=4, batch_size_think=THINK_BATCH_SIZE, target_examples=TARGET_TRAIN_EXAMPLES):
+def mine_asymmetric_frontier(models, tasks, k_rollouts=4, batch_size_think=THINK_BATCH_SIZE, target_examples=TARGET_TRAIN_EXAMPLES):
     """Two-stage asymmetric mining.
 
-    Stage A (fast, ~2 min): greedy pass@1 filter (enable_thinking=False) on all tasks.
+    Stage A (fast): greedy pass@1 filter (enable_thinking=False) on all tasks.
     Drop everything already solved — zero gradient signal.
-    Stage B (asymmetric): enable_thinking=True, k=4 rollouts + CE-SCoRe repair
+    Stage B (asymmetric): enable_thinking=True, k rollouts + CE-SCoRe repair
     ONLY on tasks that failed Stage A. Cuts mining compute ~2x while guaranteeing
     100% of mined examples are genuine pass@1 failures being amortized.
+
+    `models` may be a single model or a list of replicas (one per GPU). Replicas
+    are sharded across prompts for every generation stage. A task is dropped from
+    later Stage B rollouts after its first verified win; Stage B stops entirely
+    once `target_examples` verified synthetic examples have been collected.
     """
     t0 = time.time()
+    if not isinstance(models, (list, tuple)):
+        models = [models]
+    models = list(models)
+    if not models:
+        raise ValueError("mine_asymmetric_frontier requires at least one model")
 
     # Stage A: Fast greedy pass@1 filter (enable_thinking=False)
     pass1_prompts = [make_solve_prompt(t) for t in tasks]
-    fast_preds = []
-    for i in range(0, len(pass1_prompts), 8):
-        batch_fast, _ = generate_batch(
-            model, pass1_prompts[i:i + 8], max_new_tokens=MAX_NEW_TOKENS_SOLVE, temperature=0.0,
-            enable_thinking=False,
-        )
-        fast_preds.extend(batch_fast)
+    fast_preds = generate_prompts_sharded(
+        models, pass1_prompts, batch_size=8, max_new_tokens=MAX_NEW_TOKENS_SOLVE,
+        temperature=0.0, enable_thinking=False,
+    )
 
     failed_tasks = []
     for t, raw in zip(tasks, fast_preds):
@@ -981,7 +1680,7 @@ def mine_asymmetric_frontier(model, tasks, k_rollouts=4, batch_size_think=THINK_
     fast_solved = len(tasks) - len(failed_tasks)
     print(
         f"Stage A fast pass@1 filter: {fast_solved}/{len(tasks)} already solved; "
-        f"mining {len(failed_tasks)} failed tasks with thinking=True"
+        f"mining {len(failed_tasks)} failed tasks with thinking=True on {len(models)} model replica(s)"
     )
 
     # Stage B: Heavy thinking rollouts (enable_thinking=True) ONLY on fast-pass@1 failures
@@ -998,45 +1697,56 @@ def mine_asymmetric_frontier(model, tasks, k_rollouts=4, batch_size_think=THINK_
         "stage_c_truncated": 0,
     }
     rollout_results = {t["task_id"]: [] for t in failed_tasks}
+    frontier_ids = set()
 
     for r in range(k_rollouts):
-        prompts = [make_solve_prompt(t) for t in failed_tasks]
-        outs = []
-        for i in range(0, len(prompts), batch_size_think):
-            batch_outs, _ = generate_batch(
-                model, prompts[i:i + batch_size_think], max_new_tokens=MAX_NEW_TOKENS_THINK,
-                temperature=TEMPERATURE_SOLVE, enable_thinking=True,
-            )
-            outs.extend(batch_outs)
-        stats["stage_b_rollouts"] += len(failed_tasks)
+        active_tasks = [t for t in failed_tasks if t["task_id"] not in frontier_ids]
+        if not active_tasks:
+            break
+        if len(train_examples) >= target_examples:
+            print(f"  Stage B reached target_examples={target_examples}; stopping early at rollout {r + 1}/{k_rollouts}")
+            break
+        prompts = [make_solve_prompt(t) for t in active_tasks]
+        outs = generate_prompts_sharded(
+            models, prompts, batch_size=batch_size_think, max_new_tokens=MAX_NEW_TOKENS_THINK,
+            temperature=TEMPERATURE_SOLVE, enable_thinking=True,
+        )
+        stats["stage_b_rollouts"] += len(active_tasks)
         n_ok_r = 0
-        for t, raw in zip(failed_tasks, outs):
+        for t, raw in zip(active_tasks, outs):
             code = extract_python_code(raw, require_end_think=True)
             if not code:
                 stats["truncated_think"] += 1
             ok, err = verify_evalplus(code, t) if code else (False, "TruncatedThinkError")
             n_ok_r += int(ok)
-            rollout_results[t["task_id"]].append({"code": code, "ok": ok, "err": err})
-        print(f"  Stage B rollout {r + 1}/{k_rollouts}: {n_ok_r}/{len(failed_tasks)} solved with thinking=True")
+            res = rollout_results[t["task_id"]]
+            res.append({"code": code, "ok": ok, "err": err})
+            if ok:
+                frontier_ids.add(t["task_id"])
+                stats["frontier"] += 1
+                # Early stopping censors later rollouts; p_hat is estimated from
+                # the rollouts actually run for this task.
+                p_hat = sum(1 for row in res if row["ok"]) / max(len(res), 1)
+                fisher_w = max(0.5, 1.0 + 4.0 * p_hat * (1.0 - p_hat))
+                train_examples.append({
+                    "prompt": make_solve_prompt(t),
+                    "completion": f"```python\n{code}\n```",
+                    "weight": fisher_w,
+                    "source": "think_amortized",
+                })
+        print(
+            f"  Stage B rollout {r + 1}/{k_rollouts}: {n_ok_r}/{len(active_tasks)} solved with thinking=True "
+            f"| frontier={stats['frontier']}"
+        )
 
+    # Tasks with no verified win across sampled rollouts are candidates for repair.
     for t in failed_tasks:
-        res = rollout_results[t["task_id"]]
-        wins = [r for r in res if r["ok"]]
-        losses = [r for r in res if not r["ok"] and r["code"]]
-        p_hat = len(wins) / len(res)
-        if wins:
-            stats["frontier"] += 1
-            fisher_w = max(0.5, 1.0 + 4.0 * p_hat * (1.0 - p_hat))
-            train_examples.append({
-                "prompt": make_solve_prompt(t),
-                "completion": f"```python\n{wins[0]['code']}\n```",
-                "weight": fisher_w,
-                "source": "think_amortized",
-            })
-        else:
-            stats["unsolved"] += 1
-            if losses:
-                repair_queue.append((t, losses[0]))
+        if t["task_id"] in frontier_ids:
+            continue
+        stats["unsolved"] += 1
+        losses = [row for row in rollout_results[t["task_id"]] if not row["ok"] and row["code"]]
+        if losses:
+            repair_queue.append((t, losses[0]))
 
     # Stage C: CE-SCoRe Repair -> amortize ONLY single-shot clean solutions
     # (no REPAIR_TEMPLATE dilution; repaired_trace not used as a training target)
@@ -1046,13 +1756,10 @@ def mine_asymmetric_frontier(model, tasks, k_rollouts=4, batch_size_think=THINK_
             REPAIR_TEMPLATE.format(prompt=t["prompt"], bad_code=loss["code"], error=loss["err"])
             for t, loss in repair_queue
         ]
-        rep_outs = []
-        for i in range(0, len(rep_prompts), batch_size_think):
-            rep_batch, _ = generate_batch(
-                model, rep_prompts[i:i + batch_size_think], max_new_tokens=MAX_NEW_TOKENS_REPAIR,
-                temperature=TEMPERATURE_REPAIR, enable_thinking=True,
-            )
-            rep_outs.extend(rep_batch)
+        rep_outs = generate_prompts_sharded(
+            models, rep_prompts, batch_size=batch_size_think, max_new_tokens=MAX_NEW_TOKENS_REPAIR,
+            temperature=TEMPERATURE_REPAIR, enable_thinking=True,
+        )
         stats["stage_c_rollouts"] = len(repair_queue)
         for (t, _), rep_raw in zip(repair_queue, rep_outs):
             fixed = extract_python_code(rep_raw, require_end_think=True)
@@ -1079,6 +1786,7 @@ def mine_asymmetric_frontier(model, tasks, k_rollouts=4, batch_size_think=THINK_
         "n_tasks": len(tasks),
         "k_rollouts": k_rollouts,
         "fast_solved": fast_solved,
+        "n_models": len(models),
         "gpu_mins": round(gpu_mins, 3),
     }
     return train_examples, stats, gpu_mins, info
@@ -1120,14 +1828,10 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
     gc_kwargs = {"use_reentrant": False}
     try:
         model = prepare_model_for_kbit_training(
-            base_model, use_gradient_checkpointing=True, activation_checkpointing_kwargs=gc_kwargs
-        )
-    except TypeError:
-        model = prepare_model_for_kbit_training(
             base_model, use_gradient_checkpointing=True, gradient_checkpointing_kwargs=gc_kwargs
         )
-    if hasattr(model, "enable_input_require_grads"):
-        model.enable_input_require_grads()
+    except TypeError:
+        model = prepare_model_for_kbit_training(base_model, use_gradient_checkpointing=True)
     lora_cfg = LoraConfig(
         r=LORA_R,
         lora_alpha=LORA_ALPHA,
@@ -1137,6 +1841,21 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
         task_type="CAUSAL_LM",
     )
     peft_model = get_peft_model(model, lora_cfg)
+    # Critical: load_base_model() returns eval mode, and Transformers only runs
+    # checkpointed decoder layers when layer.training is True. PeftModel's wrapper
+    # starts in train mode but its wrapped base stays in eval, which silently
+    # disables gradient checkpointing and stores every layer activation (v2 OOM).
+    # Propagate train() to every wrapped layer and verify checkpointing is active.
+    peft_model.train()
+    gc_layers = [m for m in peft_model.modules() if getattr(m, "gradient_checkpointing", False)]
+    if not gc_layers:
+        raise RuntimeError("Gradient checkpointing is not enabled on any decoder layer; refusing to train")
+    if not all(m.training for m in gc_layers):
+        raise RuntimeError("Gradient-checkpointed layers are not in training mode; refusing to train")
+    print(
+        f"  Training setup | gc_layers={len(gc_layers)} | train_mode={peft_model.training} "
+        f"| CUDA allocated/reserved MB={cuda_mem_mb(0)}"
+    )
     prior_A = collect_prior_lora_A(archive_dirs)
 
     trainable = [p for p in peft_model.parameters() if p.requires_grad]
@@ -1171,12 +1890,13 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
     for ep in range(epochs):
         ep_dir = f"{out_dir}/epoch_{ep + 1}"
         os.makedirs(ep_dir, exist_ok=True)
+        peft_model.train()
         rng.shuffle(encoded)
         total_loss = 0.0
         steps = 0
         cur_lr = lr
         optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=True)
         for step, (ids, labels, w) in enumerate(encoded):
             ids = ids.unsqueeze(0).to(DEVICE)
             labels = labels.unsqueeze(0).to(DEVICE)
@@ -1205,11 +1925,17 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
             if (step + 1) % GRAD_ACCUM == 0 or (step + 1) == len(encoded):
                 torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                 optimizer.step()
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 global_step += 1
+            # Drop references to the previous graph/logits before the next forward.
+            del out, task_loss, orth_loss, raw_loss, loss
+        # Optimizer is recreated per epoch; release its state before loading a
+        # separate base model for cand_select evaluation.
+        optimizer.zero_grad(set_to_none=True)
+        del optimizer
         avg_loss = total_loss / max(steps, 1)
         history.append(round(avg_loss, 4))
-        print(f"  Epoch {ep + 1}/{epochs} | avg_loss={avg_loss:.4f} | last_lr={cur_lr:.2e}")
+        print(f"  Epoch {ep + 1}/{epochs} | avg_loss={avg_loss:.4f} | last_lr={cur_lr:.2e} | CUDA MB={cuda_mem_mb(0)}")
 
         # Save epoch snapshot
         peft_model.save_pretrained(ep_dir)
@@ -1257,7 +1983,6 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
         "epoch_scores": epoch_scores,
     }
     del peft_model
-    del optimizer
     return info
 
 
@@ -1333,8 +2058,7 @@ print("Saved E0 results to", f"{ROOT}/logs/e0_results.json")
 # Free the base model before the governed loop; each phase reloads a fresh copy
 # so the frozen kernel is never mutated across generations.
 del base_model
-gc.collect()
-torch.cuda.empty_cache()
+clear_cuda_cache()
 
 # %% Cell 7: Governed TinyRSI Loop (E0 -> E3) — Frontier/CE-SCoRe/O-LoRA/Gate/UCB
 if RUN_GENERATIONS == 0:
@@ -1368,20 +2092,26 @@ else:
 
         # ---- Diagnose / mine on full dev_diag using current best model ----
         # Mine all 200 dev_diag tasks with two-stage asymmetric filtering.
+        # Load one replica per visible GPU (T4 x2) and shard Stage A/B/C prompts.
         dev_batch = SPLITS["dev_diag"]
         parent_dir = archive_dirs[-1] if archive_dirs else None
-        mining_base = load_base_model()
-        mining_model = PeftModel.from_pretrained(mining_base, parent_dir) if parent_dir else mining_base
+        mining_models = []
         try:
+            for _dev_idx in range(torch.cuda.device_count()):
+                mining_models.append(load_adapter_model(_dev_idx, parent_dir))
+            print(f"Mining replicas: {len(mining_models)} GPU(s) | parent_adapter={parent_dir}")
             synth_examples, stats, mine_mins, mining_info = mine_asymmetric_frontier(
-                mining_model, dev_batch, k_rollouts=k_roll
+                mining_models, dev_batch, k_rollouts=k_roll
             )
         finally:
-            del mining_model
-            del mining_base
-            gc.collect()
-            torch.cuda.empty_cache()
-        print("Discovery stats:", stats, f"| synth examples: {len(synth_examples)} | mining: {mine_mins:.2f} min")
+            mining_models.clear()
+            del mining_models
+            clear_cuda_cache()
+        print(
+            "Discovery stats:", stats,
+            f"| synth examples: {len(synth_examples)} | mining: {mine_mins:.2f} min "
+            f"| replicas: {mining_info.get('n_models')}"
+        )
         for ex in synth_examples:
             experiences_log.append({"gen": gen, "source": ex["source"], "prompt": ex["prompt"], "completion": ex["completion"]})
 
@@ -1431,8 +2161,7 @@ else:
             )
         finally:
             del train_base
-            gc.collect()
-            torch.cuda.empty_cache()
+            clear_cuda_cache()
         train_mins = train_info["gpu_mins"]
         print(f"Trained candidate adapter in {train_mins:.2f} min -> {cand_dir}")
         cand_select_best_pass1 = train_info.get("best_cand_select_pass1")
