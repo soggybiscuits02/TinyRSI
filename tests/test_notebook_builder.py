@@ -573,7 +573,10 @@ def test_think_truncation_rescue_uses_budget_forcing_continuation():
             "max_new_tokens": max_new_tokens, "temperature": temperature,
             "enable_thinking": enable_thinking,
         })
-        return ["```python\ngood_rescued\n```"] * len(prompts)
+        # Match the real suffix: because the prompt already ends with an opening
+        # ```python fence, the model emits only the body plus a closing fence.
+        # Extraction must run on raw + suffix + continuation, not continuation alone.
+        return ["def good_rescued():\n    return True\n```"] * len(prompts)
 
     ns = _exec_nodes(
         [_function_node(tree, "mine_asymmetric_frontier")],
@@ -621,7 +624,7 @@ def test_think_truncation_rescue_uses_budget_forcing_continuation():
         "stage_c_truncated": 0,
     }
     assert len(examples) == 1 and examples[0]["source"] == "think_amortized"
-    assert "good_rescued" in examples[0]["completion"]
+    assert examples[0]["completion"] == "```python\ndef good_rescued():\n    return True\n```"
     assert info["n_models"] == 1
 
 
