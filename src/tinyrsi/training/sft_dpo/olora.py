@@ -37,7 +37,14 @@ def orthogonal_penalty(
     prior_A: Dict[str, List[torch.Tensor]],
     device: str = "cuda:0",
 ) -> torch.Tensor:
-    """||A_prior^T @ A_current||_F^2 summed over matching modules (shape-checked)."""
+    """Row-space (input-subspace) orthogonality: sum ||A_prior @ A_current^T||_F^2.
+
+    A matrices are r x d (r rank, d input dim). Rows of A span the input
+    subspace a skill writes to; making row spaces orthogonal (A A^T ~= 0,
+    an r x r Gram matrix) prevents one skill from overwriting another's
+    input directions. This is the O(r^2) form matching docs/mathematics.md §6
+    (stated there as the equivalent input-subspace orthogonality condition).
+    """
     orth = torch.tensor(0.0, device=device)
     if not prior_A:
         return orth
@@ -101,7 +108,12 @@ def train_orthogonal_lora(
         full_txt = p_txt + ex["completion"] + tokenizer.eos_token
         p_ids = tokenizer(p_txt, add_special_tokens=False)["input_ids"]
         f_ids = tokenizer(full_txt, truncation=True, max_length=max_seq_len, add_special_tokens=False)["input_ids"]
-        labels = [-100] * min(len(p_ids), len(f_ids)) + f_ids[min(len(p_ids), len(f_ids)) :]
+        # Mask the prompt portion; supervise only completion tokens. If truncation
+        # removes every completion token (len(f_ids) <= len(p_ids)), there is nothing
+        # to supervise -- skip the example rather than zeroing its entire loss.
+        if len(f_ids) <= len(p_ids):
+            continue
+        labels = [-100] * len(p_ids) + f_ids[len(p_ids) :]
         encoded.append((torch.tensor(f_ids), torch.tensor(labels), ex.get("weight", 1.0)))
 
     peft_model.train()

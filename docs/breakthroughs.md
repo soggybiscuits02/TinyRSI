@@ -2,7 +2,13 @@
 
 > Treat these as research mechanisms, not magic. Each attacks one hard limit and has an
 > explicit ablation. Formal statements live in [`mathematics.md`](mathematics.md) and
-> [`proofs.md`](proofs.md) (P1–P6). v0 implements B2–B4 on MBPP; B1 (ARDIV) is Phase 2.
+> [`proofs.md`](proofs.md) (P1–P6). v0 implements B2–B4 on MBPP; B1 (ARDIV) has a Tier 0
+> reference implementation under `src/tinyrsi/ardiv_compose/` and is the Phase 2 VMAC pilot target.
+>
+> Phase 1.5 status: diagnostic kernel completed (2-GPU sharding parity `[True, True, True, True]`,
+> GC-training peak reserved 8,361 MB < 15.64 GB T4); full v3 (`RUN_GENERATIONS=3`) pushed to Kaggle
+> (kernelId 154835226, v3) and awaiting terminal completion to confirm the first G1 promotion
+> (`ci_low > 0`). No RSI result is claimed until a completed run verifies G1–G5.
 
 Throwing more RL rounds or prompt tricks at a single 3–4B checkpoint will not pass the
 three physical bottlenecks in [`README.md`](../README.md#the-three-hard-limits).
@@ -31,7 +37,9 @@ independently at high diversity; (c) every promoted checkpoint must still pass u
 human-written `promo_gate`.
 
 **Falsification:** ARDIV + counterexample repair vs `pass@k` majority vote and 4B self-critique
-on unseen `promo_gate` coding/math. **Status:** specified; not in v0 bootstrap (Phase 2).
+on unseen `promo_gate` coding/math. **Status:** Tier 0 reference implementation complete
+(`src/tinyrsi/ardiv_compose/` — deterministic generators, oracle + fuzz/reference verification,
+SHA-256 manifest hashing, 14/14 tests); Phase 2 VMAC pilot runs it on 0.6B/1.7B before any 4B escalation.
 
 ---
 
@@ -49,7 +57,8 @@ $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{task}}(A_k, B_k) + \lambda_{\t
   Top-$m$ at inference: $\theta_{\text{eff}} = \theta_0 + \sum_{i\in\mathrm{TopK}} \alpha_i \Delta W_i$.
 
 **Falsification:** 10 sequential skill updates — O-LoRA + routing retains >95% of E0 anchor
-while sequential QLoRA degrades. **Status:** O-LoRA train in v0; Top-$k$ routing is Phase 2.
+while sequential QLoRA degrades. **Status:** O-LoRA train in v0 (`src/tinyrsi/training/sft_dpo/olora.py`;
+orthogonal_penalty + completion-only loss masking fixed); Top-$k$ routing is Phase 2.
 
 **Code:** `src/tinyrsi/training/sft_dpo/olora.py`
 
@@ -73,7 +82,8 @@ $$U(x)=\hat p(x)\bigl(1-\hat p(x)\bigr)\cdot\bigl(1-\mathrm{sim}(x,E_{\mathrm{ar
    $(x,y_{\mathrm{fail}},\mathrm{err})\to y_{\mathrm{fix}}$ (self-correction).
 
 **Falsification:** matched GPU-minutes — Fisher+CE-SCoRe vs uniform verified SFT on `promo_gate`.
-**Status:** mining + repair in v0; compositional mutation is Phase 2.
+**Status:** mining + repair in v0; compositional mutation is Phase 2. Diagnostic confirmed
+GC-training peak VRAM (8,361 MB reserved < 15.64 GB T4) with no OOM.
 
 **Code:** `src/tinyrsi/evolution/task_discovery/frontier.py`
 
@@ -116,5 +126,17 @@ domains. **Status:** UCB Level 1 in v0; Level 2 after E4.
 | B3 Fisher + CE-SCoRe | E3 |
 | B2 O-LoRA (no routing yet) | E3 / E6 |
 | B4 UCB vs fixed | E4 |
-| B1 ARDIV | Phase 2 / E2+ |
+| B1 ARDIV | Tier 0 reference done; Phase 2 / E2+ VMAC pilot |
 | B2 Top-$k$ routing | Phase 2 / E6 |
+| TTAC (test-time adaptation) | Phase 3 knockout (after VMAC replicates) |
+
+---
+
+## Appendix — Architectural flaws identified & fixed (this session)
+
+| # | Module | Flaw | Impact | Fix |
+|---|--------|------|--------|-----|
+| A1 | `training/sft_dpo/olora.py` | Completion-loss masking used `min(len(p_ids), len(f_ids))`; when the prompt alone exceeded `max_seq_len`, every completion token was masked → **zero loss** for long/truncated examples. | Silent under-training on long sequences (exactly the hard cases that need most signal). | Skip examples where `len(f_ids) <= len(p_ids)`; otherwise mask exactly `len(p_ids)` prompt tokens. |
+| A2 | `training/sft_dpo/olora.py` + `docs/mathematics.md` §6 | Docs stated column-space $\|A_i^\top A_k\|_F^2$ ($O(d^2)$) but code computes row-space $\|A_i A_k^\top\|_F^2$ ($O(r^2)$) — dimension mismatch between claim and implementation. | Documented penalty did not match the trained penalty; interference claim under-specified. | Reconciled docs to row-space / input-subspace orthogonality ($\|A_i A_k^\top\|_F^2$), matching the cheap implemented form; clarified in code + P2 proof sketch. |
+| A3 | `governance/host_controller.py` | `evaluate_gate` enforced G1–G4 only; **G5 (external replay ≥ 0.3) had no parameter and was never checked**. | Promotions could proceed with synthetic-only batches, violating the anti-collapse rule. | Added `external_replay_ratio` and `external_min` (default 0.3) parameters; gate now enforces all five G1–G5 conditions. |
+

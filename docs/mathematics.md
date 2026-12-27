@@ -127,7 +127,7 @@ Frozen base $\theta_0$; each skill $i$ is a low-rank update $\Delta W_i = B_i A_
 $B_i \in \mathbb{R}^{d \times r}$, $r = 8$ by default. For new adapter $A_k$ given promoted $\{A_1,\dots,A_{k-1}\}$:
 
 $$
-\mathcal{L}_{\text{total}} \;=\; \mathcal{L}_{\text{task}}(A_k, B_k) \;+\; \lambda_{\text{orth}} \sum_{i=1}^{k-1} \bigl\| A_i^\top A_k \bigr\|_F^2,
+\mathcal{L}_{\text{total}} \;=\; \mathcal{L}_{\text{task}}(A_k, B_k) \;+\; \lambda_{\text{orth}} \sum_{i=1}^{k-1} \bigl\| A_i A_k^\top \bigr\|_F^2,
 \qquad \lambda_{\text{orth}} = 0.05 \text{ (v0 default)}.
 $$
 
@@ -141,9 +141,11 @@ $$
 with routing weights from task-embedding similarity. VRAM cost stays at 4B; *effective* knowledge scales
 with archive size. A rank-8 adapter is ~15–25 MB on disk.
 
-**Interference intuition.** If $A_k$ is exactly orthogonal to all $A_i$ ($i<k$), then to first order the
-gradient update for skill $k$ does not move weights in directions used by prior skills — the formal
-statement and its limits are Proposition P2 in `docs/proofs.md`.
+**Interference intuition.** If $A_k$ is exactly orthogonal to all $A_i$ ($i<k$) in the input-subspace
+(row-space) sense — i.e. $A_i A_k^\top \approx 0$ — then to first order the gradient update for skill $k$
+does not move weights in directions used by prior skills — the formal statement and its limits are
+Proposition P2 in `docs/proofs.md`. The rows of $A$ span the input subspace each skill writes to, so
+row-space orthogonality (an $O(r^2)$ Gram matrix) is the cheap, implementable form of the penalty.
 
 ---
 

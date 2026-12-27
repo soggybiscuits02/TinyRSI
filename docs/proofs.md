@@ -46,15 +46,16 @@ first-order change in prior-skill loss from training skill $k$ is zero.
 
 **Proof sketch.** First-order change: $\Delta \mathcal{L}_i \approx \langle \nabla_{\Delta W_i}\mathcal{L}_i,\ \Delta W_k \rangle_F$.
 With $\Delta W_k = B_k A_k$ and $\Delta W_i = B_i A_i$, the inner product factors through
-$A_i^\top (\cdot) A_k$-type terms; exact orthogonality $A_i^\top A_k = 0$ kills the leading term
-under the standard low-rank factorization (the $B$ factors contribute only higher-order / cross terms
-in the exact statement — hence "first-order" and "reduction," not elimination).
-The penalty $\lambda_{\text{orth}}\sum_i \|A_i^\top A_k\|_F^2$ is the soft version: it bounds the
-residual inner product by $\|A_i^\top A_k\|_F \cdot \|\nabla \mathcal{L}_i\|_F$ (Cauchy–Schwarz),
-so driving the penalty down drives interference down. ∎ (sketch)
+$A_i A_k^\top$-type (input-subspace / row-space) terms; exact row-space orthogonality
+$A_i A_k^\top = 0$ kills the leading term under the standard low-rank factorization (the $B$ factors
+contribute only higher-order / cross terms in the exact statement — hence "first-order" and
+"reduction," not elimination). The penalty $\lambda_{\text{orth}}\sum_i \|A_i A_k^\top\|_F^2$ is the
+soft version: it bounds the residual inner product via Cauchy–Schwarz, so driving the penalty down
+drives interference down. ∎ (sketch)
 
-**Limits (honest).** Orthogonality in $A$-space does not guarantee orthogonality in full weight space
-($B$ factors, nonlinearities, shared MLP blocks). P2 is a *reduction* claim, not a no-forgetting guarantee.
+**Limits (honest).** Row-space orthogonality in $A$-space does not guarantee orthogonality in full weight
+space ($B$ factors, nonlinearities, shared MLP blocks). P2 is a *reduction* claim, not a no-forgetting
+guarantee.
 
 **Falsification test.** Across 10 sequential skill updates: O-LoRA + archive routing retains >95% of
 baseline anchor scores while sequential QLoRA (no penalty, monolithic) degrades. If O-LoRA $\approx$

@@ -15,9 +15,11 @@ class GateResult:
 
 def evaluate_gate(delta_promo: float, ci_low: float, cand_anchor: float,
                   parent_anchor: float, diversity_ok: bool = True,
-                  synthetic_ratio: float = 0.0, epsilon_anchor: float = 0.04,
-                  synthetic_cap: float = 0.7) -> GateResult:
-    """Promote iff CI>0 AND anchor non-regression AND diversity AND synthetic cap."""
+                  synthetic_ratio: float = 0.0, external_replay_ratio: float = 0.0,
+                  epsilon_anchor: float = 0.04, synthetic_cap: float = 0.7,
+                  external_min: float = 0.3) -> GateResult:
+    """Promote iff CI>0 AND anchor non-regression AND diversity AND synthetic cap
+    AND external replay minimum (G5). All five governance conditions G1-G5."""
     reasons = []
     if ci_low <= 0:
         reasons.append("G1: CI lower bound <= 0")
@@ -28,5 +30,9 @@ def evaluate_gate(delta_promo: float, ci_low: float, cand_anchor: float,
         reasons.append("G3: diversity floor violated")
     if synthetic_ratio > synthetic_cap:
         reasons.append("G4: synthetic cap exceeded")
-    promoted = (ci_low > 0) and anchor_ok and diversity_ok and (synthetic_ratio <= synthetic_cap)
+    external_ok = external_replay_ratio >= external_min
+    if not external_ok:
+        reasons.append("G5: external replay below minimum")
+    promoted = (ci_low > 0) and anchor_ok and diversity_ok and \
+        (synthetic_ratio <= synthetic_cap) and external_ok
     return GateResult(promoted=promoted, delta_promo=delta_promo, anchor_ok=anchor_ok, reasons=reasons)

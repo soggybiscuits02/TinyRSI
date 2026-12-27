@@ -1,4 +1,13 @@
 # Changelog
+## 0.0.10 — Docs polish + architectural flaw fixes (CPU-side, while full v3 runs)
+- Fixed `training/sft_dpo/olora.py` completion-loss masking: skip examples where truncation removes every completion token (`len(f_ids) <= len(p_ids)`) instead of zeroing their entire loss; matches the canonical notebook cell (already correct). Now consistent with `notebooks/kaggle_v0_bootstrap.py` lines 1965-1966.
+- Reconciled O-LoRA orthogonality formula across `olora.py`, `docs/mathematics.md` §6, and `docs/proofs.md` P2: row-space / input-subspace orthogonality $\|A_i A_k^\top\|_F^2$ ($O(r^2)$, matches the implemented penalty) replaces the previously documented column-space $\|A_i^\top A_k\|_F^2$ ($O(d^2)$) that did not match the code. Clarified P2 as a first-order reduction claim, not a no-forgetting guarantee.
+- Added G5 enforcement to `governance/host_controller.py` `evaluate_gate()`: new `external_replay_ratio` and `external_min=0.3` parameters; gate now enforces all five G1–G5 conditions (previously G5 was documented but never checked).
+- Added `tests/test_host_controller.py` (G1–G5, 5 tests) and `tests/test_olora_orthogonality.py` (row-space orthogonality, 4 tests). Full suite: **77/77 passing**.
+- Polished `docs/breakthroughs.md`: updated status lines (Tier 0 ARDIV-Compose reference complete, diagnostic peak VRAM 8,361 MB < 15.64 GB T4, full v3 pushed v3 awaiting terminal), appended architectural-flaws appendix (A1–A3 with fixes), added TTAC to the mechanism→stage mapping table.
+- Drafted `docs/research_thesis.md` and `docs/experiments_ardiv_compose.md` (VMAC thesis + Trap 1/2/3 pre-registration; committed as draft for review).
+- Added `src/tinyrsi/ttac_sim/` (test-time adaptation simulation harness; 11 tests) and `src/tinyrsi/ardiv_compose/` (Tier 0 reference implementation; 14 tests).
+
 ## 0.0.9 — Option B thinking-truncation rescue and peak-VRAM telemetry
 - Added a **mining-only** Stage B truncation rescue (Option B, budget-forcing continuation) for thinking rollouts that exhaust `MAX_NEW_TOKENS_THINK=2048` without a closing think tag:
   - Keeps the already-computed reasoning tokens, appends `THINK_CONTINUATION_SUFFIX` (`"\n\nWait, I have enough analysis. Let me write the final solution now.\n</think>\n\n```python\n"`), and samples one short continuation (`THINK_CONTINUATION_MAX_NEW_TOKENS=512`, `THINK_CONTINUATION_TEMPERATURE=0.2`) through the same 2-GPU sharded generation path.
