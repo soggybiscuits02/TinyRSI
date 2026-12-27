@@ -284,6 +284,28 @@ Measured greedy throughput on v10 Kaggle T4: `3.12 s/task` overall (`540.5/170` 
        (see §4.3).
     4. **Memory hygiene:** `clear_cuda_cache()` clears every visible GPU; mining, training,
        E0, and adapter evaluation release references before clearing.
+    5. **Option B thinking-truncation rescue (mining only):** when a Stage B rollout leaves
+       the initial extraction empty and its raw output has no closing think tag (the v2
+       `truncated_think` case), keep the already-computed reasoning tokens, append
+       `THINK_CONTINUATION_SUFFIX = "\n\nWait, I have enough analysis. Let me write the final
+       solution now.\n</think>\n\n```python\n"`, and sample one short continuation
+       (`THINK_CONTINUATION_MAX_NEW_TOKENS=512`, `THINK_CONTINUATION_TEMPERATURE=0.2`) via
+       `generate_prompts_sharded(..., raw_prompts=True)` / `generate_continuation_batch`.
+       Continuation tokenization uses `max_length=None` so the suffix is never cut off.
+       Verified rescued code enters the same frontier, early-stop, and `p_hat` accounting;
+       new stats `think_rescue_attempts`, `think_rescue_codes`, `think_rescue_wins` track
+       attempts, syntactically extractable codes, and oracle-verified wins. Eval splits,
+       prompts, and gates are unchanged. Option A was rejected because a concise-reasoning
+       prompt changes every Stage B rollout's reasoning distribution, whereas Option B only
+       spends ~512 extra tokens on traces already paid for. Recovery rate is unverified until
+       a Kaggle run with thinking enabled completes; v3 diagnostic/smoke paths without
+       truncation do not exercise it.
+    6. **Peak-VRAM telemetry:** `cuda_peak_mem_mb()` wraps `max_memory_allocated` /
+       `max_memory_reserved`; `train_orthogonal_lora` resets peak stats at the start of each
+       epoch (excluding prior-epoch `cand_select` eval peaks), prints peak MB per epoch, and
+       records the max training `peak_cuda_allocated_mb` / `peak_cuda_reserved_mb` in
+       `train_info` (`logs/gen*_train_info.json`).
+    Tests: **41/41 passing**; notebook rebuilt (9 cells).
 - **Outcome:** pending. Claim an RSI gain only if ≥1 generation is promoted with G1
   `ci_low > 0` and G2–G5 pass; record `logs/ledger.json`, `logs/run_summary.json`,
   `logs/sealed_audit.json`, and per-gen gate details when complete.

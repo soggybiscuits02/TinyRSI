@@ -73,9 +73,11 @@ routing can be validated.
   base stayed in eval mode (OOM at `loss.backward()`). v2 had already completed mining
   (19 unique frontier tasks, 171/280 thinking outputs truncated, 0/16 repairs) and parent
   `cand_select` `0.533 (32/60)`; no RSI claim. v3 fixes `peft_model.train()`/GC fail-closed
-  guard, 2-GPU mining sharding, per-task early-stop, and embedded v10 `ref_time_s` timings
-  (38/38 tests passing); see `experiments/e0e3_1p5_smoke_e0.md` for v2 evidence and the
-  wall-clock budget.
+  guard, 2-GPU mining sharding, per-task early-stop, embedded v10 `ref_time_s` timings,
+  Option B thinking-truncation continuation rescue (mining only; 512 tokens @ temp 0.2 on
+  truncated Stage B traces), and peak-VRAM telemetry (`peak_cuda_allocated_mb` /
+  `peak_cuda_reserved_mb`) (41/41 tests passing); see
+  `experiments/e0e3_1p5_smoke_e0.md` for v2 evidence and the wall-clock budget.
 
 
 ## Phase 2 — ARDIV + Multi-Adapter Routing (v0.2)

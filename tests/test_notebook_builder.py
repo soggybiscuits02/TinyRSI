@@ -424,6 +424,15 @@ def test_training_enables_gradient_checkpointing_in_train_mode():
     # All phases free both GPUs' cached blocks through the shared helper.
     assert "del base_model\nclear_cuda_cache()" in source
     assert "mining_models.clear()" in source and "clear_cuda_cache()" in source
+    # Training logs true per-epoch peak training VRAM (eval peaks excluded).
+    assert "torch.cuda.reset_peak_memory_stats(0)" in source
+    assert "cuda_peak_mem_mb(0)" in source
+    ep_loop_i = source.index("for ep in range(epochs):", get_i)
+    ep_train_i = source.index("peft_model.train()", ep_loop_i)
+    assert "torch.cuda.reset_peak_memory_stats(0)" in source[ep_loop_i:ep_train_i]
+    assert "train_peak_alloc_mb = max(train_peak_alloc_mb, peak_alloc_mb)" in source
+    assert '"peak_cuda_allocated_mb": round(train_peak_alloc_mb, 1) if train_peak_alloc_mb > 0 else None' in source
+    assert '"peak_cuda_reserved_mb": round(train_peak_reserved_mb, 1) if train_peak_reserved_mb > 0 else None' in source
 
 
 def test_mine_asymmetric_frontier_unpacks_generate_batch_tuple_and_tracks_truncation():
@@ -446,24 +455,34 @@ def test_mine_asymmetric_frontier_unpacks_generate_batch_tuple_and_tracks_trunca
         if not enable_thinking:
             return ["bad_stage_a", "bad_stage_a2"][:n], n * 10
         if temperature == 0.6:
-            return ["good_repair"] * n, n * 20
+            return ["repair reasoning </think>\n```python\ngood_repair\n```"] * n, n * 20
         calls["stage_b"] += 1
         if calls["stage_b"] == 1:
-            return ["good_solution", "bad_loss"][:n], n * 30
+            return [
+                "thinking  </think>\n```python\ngood_solution\n```",
+                "thinking  </think>\n```python\nbad_loss\n```",
+            ][:n], n * 30
         return ["TRUNCATED_THINK"] * n, n * 5
 
     def fake_extract(text, require_end_think=False):
         if not isinstance(text, str):
             return text.strip()  # mirrors the real AttributeError on a tuple/list leak
-        if require_end_think and text == "TRUNCATED_THINK":
+        if "</think>" in text:
+            text = text.split("</think>")[-1]
+        elif require_end_think:
             return ""
-        return text
+        if "```python" in text:
+            return text.split("```python")[-1].split("```")[0].strip()
+        return text.strip()
 
     def fake_verify(code, task):
         ok = "good" in code
         return ok, "" if ok else "AssertionError: mismatch"
 
-    def fake_shard(models, prompts, batch_size, max_new_tokens, temperature, enable_thinking=False):
+    def fake_shard(models, prompts, batch_size, max_new_tokens, temperature, enable_thinking=False, raw_prompts=False):
+        if raw_prompts:
+            assert len(prompts) == 1
+            return ["print('still_bad')"] * len(prompts)
         # Single-model fake path; mirrors generate_prompts_sharded output ordering.
         return fake_generate_batch(models, prompts, max_new_tokens, temperature, enable_thinking=enable_thinking)[0]
 
@@ -477,9 +496,13 @@ def test_mine_asymmetric_frontier_unpacks_generate_batch_tuple_and_tracks_trunca
             "TEMPERATURE_SOLVE": 0.7,
             "TEMPERATURE_REPAIR": 0.6,
             "THINK_BATCH_SIZE": 4,
+            "THINK_CONTINUATION_SUFFIX": "\n\nWait, I have enough analysis. Let me write the final solution now.\n</think>\n\n```python\n",
+            "THINK_CONTINUATION_MAX_NEW_TOKENS": 512,
+            "THINK_CONTINUATION_TEMPERATURE": 0.2,
             "TARGET_TRAIN_EXAMPLES": 70,
             "REPAIR_TEMPLATE": "{prompt}|{bad_code}|{error}",
             "make_solve_prompt": lambda t: t["prompt"],
+            "_chat_template": lambda p, enable_thinking=False: f"<chat think={enable_thinking}>{p}",
             "generate_prompts_sharded": fake_shard,
             "extract_python_code": fake_extract,
             "verify_evalplus": fake_verify,
@@ -489,7 +512,8 @@ def test_mine_asymmetric_frontier_unpacks_generate_batch_tuple_and_tracks_trunca
 
     assert gpu_mins >= 0.0 and info["n_tasks"] == 2 and info["fast_solved"] == 0 and info["n_models"] == 1
     # Early-stop drops task 1 after its rollout-1 win, so rollout 2 samples only
-    # task 2 (truncated). Stage C repairs task 2 from its rollout-1 loss.
+    # task 2 (truncated). Its continuation code is invalid, so Stage C repairs
+    # task 2 from its rollout-1 loss.
     assert stats == {
         "fast_solved": 0,
         "frontier": 1,
@@ -498,6 +522,9 @@ def test_mine_asymmetric_frontier_unpacks_generate_batch_tuple_and_tracks_trunca
         "repair_attempts": 1,
         "stage_b_rollouts": 3,
         "truncated_think": 1,
+        "think_rescue_attempts": 1,
+        "think_rescue_codes": 1,
+        "think_rescue_wins": 0,
         "stage_c_rollouts": 1,
         "stage_c_truncated": 0,
     }
@@ -509,3 +536,149 @@ def test_mine_asymmetric_frontier_unpacks_generate_batch_tuple_and_tracks_trunca
     assert examples[1]["weight"] == pytest.approx(1.5)
     assert "good_solution" in examples[0]["completion"]
     assert "good_repair" in examples[1]["completion"]
+
+
+def test_think_truncation_rescue_uses_budget_forcing_continuation():
+    _, tree = _source_tree()
+    suffix = _assignment_value(tree, "THINK_CONTINUATION_SUFFIX")
+    max_new = _assignment_value(tree, "THINK_CONTINUATION_MAX_NEW_TOKENS")
+    temp = _assignment_value(tree, "THINK_CONTINUATION_TEMPERATURE")
+    assert suffix.startswith("\n\nWait, I have enough analysis.")
+    assert "</think>" in suffix and suffix.rstrip().endswith("```python")
+    assert max_new == 512 and temp == pytest.approx(0.2)
+
+    task = {"task_id": "Mbpp/9", "prompt": "problem 9", "entry_point": "f"}
+    calls = {"raw": []}
+
+    def fake_extract(text, require_end_think=False):
+        if "</think>" in text:
+            text = text.split("</think>")[-1]
+        elif require_end_think:
+            return ""
+        if "```python" in text:
+            return text.split("```python")[-1].split("```")[0].strip()
+        return text.strip()
+
+    def fake_verify(code, task):
+        ok = "good" in code
+        return ok, "" if ok else "AssertionError: mismatch"
+
+    def fake_shard(models, prompts, batch_size, max_new_tokens, temperature, enable_thinking=False, raw_prompts=False):
+        if not raw_prompts:
+            if not enable_thinking:
+                return ["bad_stage_a"]
+            return ["unfinished reasoning without a closing tag"] * len(prompts)
+        calls["raw"].append({
+            "prompts": list(prompts), "batch_size": batch_size,
+            "max_new_tokens": max_new_tokens, "temperature": temperature,
+            "enable_thinking": enable_thinking,
+        })
+        return ["```python\ngood_rescued\n```"] * len(prompts)
+
+    ns = _exec_nodes(
+        [_function_node(tree, "mine_asymmetric_frontier")],
+        {
+            "time": __import__("time"),
+            "MAX_NEW_TOKENS_SOLVE": 512,
+            "MAX_NEW_TOKENS_THINK": 2048,
+            "MAX_NEW_TOKENS_REPAIR": 640,
+            "TEMPERATURE_SOLVE": 0.7,
+            "TEMPERATURE_REPAIR": 0.6,
+            "THINK_BATCH_SIZE": 4,
+            "THINK_CONTINUATION_SUFFIX": suffix,
+            "THINK_CONTINUATION_MAX_NEW_TOKENS": max_new,
+            "THINK_CONTINUATION_TEMPERATURE": temp,
+            "TARGET_TRAIN_EXAMPLES": 70,
+            "REPAIR_TEMPLATE": "{prompt}|{bad_code}|{error}",
+            "make_solve_prompt": lambda t: t["prompt"],
+            "_chat_template": lambda p, enable_thinking=False: f"<chat think={enable_thinking}>{p}",
+            "generate_prompts_sharded": fake_shard,
+            "extract_python_code": fake_extract,
+            "verify_evalplus": fake_verify,
+        },
+    )
+    examples, stats, _, info = ns["mine_asymmetric_frontier"]([object()], [task], k_rollouts=1)
+
+    assert len(calls["raw"]) == 1
+    req = calls["raw"][0]
+    assert req["max_new_tokens"] == 512 and req["temperature"] == pytest.approx(0.2)
+    assert req["enable_thinking"] is True
+    assert req["prompts"] == [
+        "<chat think=True>problem 9" + "unfinished reasoning without a closing tag" + suffix
+    ]
+    assert stats == {
+        "fast_solved": 0,
+        "frontier": 1,
+        "unsolved": 0,
+        "repaired": 0,
+        "repair_attempts": 0,
+        "stage_b_rollouts": 1,
+        "truncated_think": 1,
+        "think_rescue_attempts": 1,
+        "think_rescue_codes": 1,
+        "think_rescue_wins": 1,
+        "stage_c_rollouts": 0,
+        "stage_c_truncated": 0,
+    }
+    assert len(examples) == 1 and examples[0]["source"] == "think_amortized"
+    assert "good_rescued" in examples[0]["completion"]
+    assert info["n_models"] == 1
+
+
+def test_extract_python_code_accepts_rescued_continuation_after_suffix():
+    _, tree = _source_tree()
+    suffix = _assignment_value(tree, "THINK_CONTINUATION_SUFFIX")
+    ns = _exec_nodes([_function_node(tree, "extract_python_code")], {})
+    extract = ns["extract_python_code"]
+    assert extract("still thinking without a close", require_end_think=True) == ""
+    merged = "still thinking without a close" + suffix + "def add(a, b):\n    return a + b\n```"
+    code = extract(merged, require_end_think=True)
+    assert code.startswith("def add(a, b):") and "return a + b" in code
+
+
+def test_generate_prompts_sharded_raw_continuation_bypasses_chat_template():
+    _, tree = _source_tree()
+    nodes = [
+        _function_node(tree, "_model_device"),
+        _function_node(tree, "_generate_one_model"),
+        _function_node(tree, "_generate_one_model_inner"),
+        _function_node(tree, "generate_prompts_sharded"),
+    ]
+    fake_torch = SimpleNamespace(
+        device=lambda value: SimpleNamespace(type="cpu", value=value),
+        cuda=SimpleNamespace(is_available=lambda: False),
+    )
+
+    def forbidden_generate_batch(*args, **kwargs):
+        raise AssertionError("raw continuation must not call chat-templated generate_batch")
+
+    seen = []
+
+    def fake_continuation(model, prompts, max_new_tokens, temperature):
+        seen.append((model.name, list(prompts), max_new_tokens, temperature))
+        return [f"{model.name}:{p}" for p in prompts], len(prompts)
+
+    ns = _exec_nodes(
+        nodes,
+        {
+            "torch": fake_torch,
+            "DEVICE": "cuda:0",
+            "ThreadPoolExecutor": __import__("concurrent.futures", fromlist=["ThreadPoolExecutor"]).ThreadPoolExecutor,
+            "generate_batch": forbidden_generate_batch,
+            "generate_continuation_batch": fake_continuation,
+        },
+    )
+    shard = ns["generate_prompts_sharded"]
+    models = [SimpleNamespace(name="m0", device="cpu"), SimpleNamespace(name="m1", device="cpu")]
+    out = shard(
+        models, ["raw0", "raw1", "raw2"], batch_size=2, max_new_tokens=512,
+        temperature=0.2, enable_thinking=True, raw_prompts=True,
+    )
+    assert out == ["m0:raw0", "m0:raw1", "m1:raw2"]
+    assert sorted(seen) == [
+        ("m0", ["raw0", "raw1"], 512, 0.2),
+        ("m1", ["raw2"], 512, 0.2),
+    ]
+    source = SRC.read_text(encoding="utf-8")
+    assert "max_length=None" in source
+    assert "raw_prompts=True" in source

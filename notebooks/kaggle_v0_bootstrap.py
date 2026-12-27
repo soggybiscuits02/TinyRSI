@@ -147,6 +147,12 @@ ENABLE_THINKING_MINING = True
 ENABLE_THINKING_EVAL = False
 MAX_NEW_TOKENS_THINK = 2048
 THINK_BATCH_SIZE = 4
+# Option B truncation rescue: when a thinking rollout exhausts the token budget
+# before emitting </think>, append a budget-forcing suffix and sample one short
+# continuation (mining only; eval splits/gates are untouched).
+THINK_CONTINUATION_SUFFIX = "\n\nWait, I have enough analysis. Let me write the final solution now.\n</think>\n\n```python\n"
+THINK_CONTINUATION_MAX_NEW_TOKENS = 512
+THINK_CONTINUATION_TEMPERATURE = 0.2
 
 # Promotion gate (docs/governance.md G1-G5)
 EPSILON_ANCHOR = 0.04
@@ -223,6 +229,8 @@ CONFIG = {
     "enable_thinking_mining": ENABLE_THINKING_MINING,
     "enable_thinking_eval": ENABLE_THINKING_EVAL,
     "max_new_tokens_think": MAX_NEW_TOKENS_THINK,
+    "think_continuation_max_new_tokens": THINK_CONTINUATION_MAX_NEW_TOKENS,
+    "think_continuation_temperature": THINK_CONTINUATION_TEMPERATURE,
     "target_train_examples": TARGET_TRAIN_EXAMPLES,
     "cand_select_gate": CAND_SELECT_GATE,
 }
@@ -1373,6 +1381,13 @@ def cuda_mem_mb(device_idx=0):
     )
 
 
+def cuda_peak_mem_mb(device_idx=0):
+    return (
+        round(torch.cuda.max_memory_allocated(device_idx) / 1e6, 1),
+        round(torch.cuda.max_memory_reserved(device_idx) / 1e6, 1),
+    )
+
+
 def load_base_model(device_idx=0):
     kwargs = dict(
         quantization_config=bnb_config,
@@ -1472,15 +1487,20 @@ def _model_device(model):
 
 
 @torch.inference_mode()
-def generate_batch(model, prompts, max_new_tokens=512, temperature=0.7, top_p=TOP_P, enable_thinking=False):
+def _generate_formatted_batch(model, formatted, max_new_tokens, temperature, top_p=TOP_P, max_length=MAX_SEQ_LEN):
+    """Tokenize already-formatted prompts and generate one batch of completions.
+
+    `max_length=None` disables truncation, which is needed for truncation-rescue
+    continuations whose appended suffix must never be cut off on the left.
+    """
     device = _model_device(model)
     model.eval()
     with _TOKENIZER_LOCK:
         tokenizer.padding_side = "left"
-        formatted = [_chat_template(p, enable_thinking=enable_thinking) for p in prompts]
-        inputs = tokenizer(
-            formatted, return_tensors="pt", padding=True, truncation=True, max_length=MAX_SEQ_LEN
-        ).to(device)
+        tok_kwargs = dict(return_tensors="pt", padding=True)
+        if max_length is not None:
+            tok_kwargs.update(truncation=True, max_length=max_length)
+        inputs = tokenizer(formatted, **tok_kwargs).to(device)
     do_sample = temperature > 0.0
     gen_kwargs = dict(
         max_new_tokens=max_new_tokens,
@@ -1497,32 +1517,67 @@ def generate_batch(model, prompts, max_new_tokens=512, temperature=0.7, top_p=TO
     return decoded, n_tokens
 
 
-def _generate_one_model(model, prompts, batch_size, max_new_tokens, temperature, enable_thinking):
+@torch.inference_mode()
+def generate_batch(model, prompts, max_new_tokens=512, temperature=0.7, top_p=TOP_P, enable_thinking=False):
+    with _TOKENIZER_LOCK:
+        formatted = [_chat_template(p, enable_thinking=enable_thinking) for p in prompts]
+    return _generate_formatted_batch(
+        model, formatted, max_new_tokens=max_new_tokens, temperature=temperature,
+        top_p=top_p, max_length=MAX_SEQ_LEN,
+    )
+
+
+@torch.inference_mode()
+def generate_continuation_batch(
+    model, full_prompts, max_new_tokens=THINK_CONTINUATION_MAX_NEW_TOKENS,
+    temperature=THINK_CONTINUATION_TEMPERATURE, top_p=TOP_P,
+):
+    """Continue already-formed full text prompts (chat template + truncated trace + suffix)."""
+    return _generate_formatted_batch(
+        model, full_prompts, max_new_tokens=max_new_tokens, temperature=temperature,
+        top_p=top_p, max_length=None,
+    )
+
+
+def _generate_one_model(model, prompts, batch_size, max_new_tokens, temperature, enable_thinking, raw_prompts=False):
     dev = _model_device(model)
     ctx = torch.cuda.device(dev) if dev.type == "cuda" and torch.cuda.is_available() else None
     if ctx is not None:
         with ctx:
-            return _generate_one_model_inner(model, prompts, batch_size, max_new_tokens, temperature, enable_thinking)
-    return _generate_one_model_inner(model, prompts, batch_size, max_new_tokens, temperature, enable_thinking)
+            return _generate_one_model_inner(
+                model, prompts, batch_size, max_new_tokens, temperature, enable_thinking, raw_prompts
+            )
+    return _generate_one_model_inner(
+        model, prompts, batch_size, max_new_tokens, temperature, enable_thinking, raw_prompts
+    )
 
 
-def _generate_one_model_inner(model, prompts, batch_size, max_new_tokens, temperature, enable_thinking):
+def _generate_one_model_inner(model, prompts, batch_size, max_new_tokens, temperature, enable_thinking, raw_prompts=False):
     outs = []
     for i in range(0, len(prompts), batch_size):
-        batch_outs, _ = generate_batch(
-            model, prompts[i:i + batch_size], max_new_tokens=max_new_tokens,
-            temperature=temperature, enable_thinking=enable_thinking,
-        )
+        if raw_prompts:
+            batch_outs, _ = generate_continuation_batch(
+                model, prompts[i:i + batch_size], max_new_tokens=max_new_tokens, temperature=temperature,
+            )
+        else:
+            batch_outs, _ = generate_batch(
+                model, prompts[i:i + batch_size], max_new_tokens=max_new_tokens,
+                temperature=temperature, enable_thinking=enable_thinking,
+            )
         outs.extend(batch_outs)
     return outs
 
 
-def generate_prompts_sharded(models, prompts, batch_size, max_new_tokens, temperature, enable_thinking=False):
+def generate_prompts_sharded(
+    models, prompts, batch_size, max_new_tokens, temperature, enable_thinking=False, raw_prompts=False,
+):
     """Generate prompts with one model per GPU, splitting prompts into contiguous chunks.
 
     Output order matches the input prompt order. With a single model this is a
     plain batched generation loop; with two T4s each GPU runs its own replica
     concurrently so high-token thinking rollouts roughly double throughput.
+    `raw_prompts=True` sends prompts directly to continuation generation without
+    applying the chat template (used for truncation-rescue continuations).
     """
     if not prompts:
         return []
@@ -1533,7 +1588,7 @@ def generate_prompts_sharded(models, prompts, batch_size, max_new_tokens, temper
         raise ValueError("generate_prompts_sharded requires at least one model")
     if len(models) == 1 or len(prompts) == 1:
         return _generate_one_model(
-            models[0], prompts, batch_size, max_new_tokens, temperature, enable_thinking
+            models[0], prompts, batch_size, max_new_tokens, temperature, enable_thinking, raw_prompts
         )
     n = min(len(models), len(prompts))
     base, rem = divmod(len(prompts), n)
@@ -1545,7 +1600,7 @@ def generate_prompts_sharded(models, prompts, batch_size, max_new_tokens, temper
 
     def _run(idx):
         return _generate_one_model(
-            models[idx], chunks[idx], batch_size, max_new_tokens, temperature, enable_thinking
+            models[idx], chunks[idx], batch_size, max_new_tokens, temperature, enable_thinking, raw_prompts
         )
 
     with ThreadPoolExecutor(max_workers=n) as pool:
@@ -1693,6 +1748,9 @@ def mine_asymmetric_frontier(models, tasks, k_rollouts=4, batch_size_think=THINK
         "repair_attempts": 0,
         "stage_b_rollouts": 0,
         "truncated_think": 0,
+        "think_rescue_attempts": 0,
+        "think_rescue_codes": 0,
+        "think_rescue_wins": 0,
         "stage_c_rollouts": 0,
         "stage_c_truncated": 0,
     }
@@ -1712,11 +1770,43 @@ def mine_asymmetric_frontier(models, tasks, k_rollouts=4, batch_size_think=THINK
             temperature=TEMPERATURE_SOLVE, enable_thinking=True,
         )
         stats["stage_b_rollouts"] += len(active_tasks)
+        initial_codes = [extract_python_code(raw, require_end_think=True) for raw in outs]
+        truncated_idx = [
+            i for i, raw in enumerate(outs)
+            if not initial_codes[i] and "</think>" not in str(raw)
+        ]
+        rescued_by_idx = {}
+        rescued_codes_r = 0
+        rescued_wins_r = 0
+        if truncated_idx:
+            stats["truncated_think"] += len(truncated_idx)
+            stats["think_rescue_attempts"] += len(truncated_idx)
+            # Option B: keep the already-computed thinking tokens and force a
+            # short final-answer continuation instead of discarding the rollout.
+            continuation_prompts = [
+                _chat_template(prompts[i], enable_thinking=True) + outs[i] + THINK_CONTINUATION_SUFFIX
+                for i in truncated_idx
+            ]
+            continuations = generate_prompts_sharded(
+                models, continuation_prompts, batch_size=batch_size_think,
+                max_new_tokens=THINK_CONTINUATION_MAX_NEW_TOKENS,
+                temperature=THINK_CONTINUATION_TEMPERATURE,
+                enable_thinking=True, raw_prompts=True,
+            )
+            for i, cont in zip(truncated_idx, continuations):
+                merged = outs[i] + THINK_CONTINUATION_SUFFIX + cont
+                rescue_code = extract_python_code(merged, require_end_think=True)
+                if rescue_code:
+                    rescued_by_idx[i] = rescue_code
+                    rescued_codes_r += 1
+                    stats["think_rescue_codes"] += 1
         n_ok_r = 0
-        for t, raw in zip(active_tasks, outs):
-            code = extract_python_code(raw, require_end_think=True)
-            if not code:
-                stats["truncated_think"] += 1
+        for i, (t, raw) in enumerate(zip(active_tasks, outs)):
+            code = initial_codes[i]
+            rescued = False
+            if not code and i in rescued_by_idx:
+                code = rescued_by_idx[i]
+                rescued = True
             ok, err = verify_evalplus(code, t) if code else (False, "TruncatedThinkError")
             n_ok_r += int(ok)
             res = rollout_results[t["task_id"]]
@@ -1724,6 +1814,9 @@ def mine_asymmetric_frontier(models, tasks, k_rollouts=4, batch_size_think=THINK
             if ok:
                 frontier_ids.add(t["task_id"])
                 stats["frontier"] += 1
+                if rescued:
+                    rescued_wins_r += 1
+                    stats["think_rescue_wins"] += 1
                 # Early stopping censors later rollouts; p_hat is estimated from
                 # the rollouts actually run for this task.
                 p_hat = sum(1 for row in res if row["ok"]) / max(len(res), 1)
@@ -1736,7 +1829,8 @@ def mine_asymmetric_frontier(models, tasks, k_rollouts=4, batch_size_think=THINK
                 })
         print(
             f"  Stage B rollout {r + 1}/{k_rollouts}: {n_ok_r}/{len(active_tasks)} solved with thinking=True "
-            f"| frontier={stats['frontier']}"
+            f"| frontier={stats['frontier']} | truncated={len(truncated_idx)} "
+            f"| rescued={rescued_wins_r}/{len(truncated_idx)} (codes={rescued_codes_r})"
         )
 
     # Tasks with no verified win across sampled rollouts are candidates for repair.
@@ -1886,10 +1980,16 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
     selected_epoch = None
     epoch_scores = []
     history = []
+    train_peak_alloc_mb = 0.0
+    train_peak_reserved_mb = 0.0
 
     for ep in range(epochs):
         ep_dir = f"{out_dir}/epoch_{ep + 1}"
         os.makedirs(ep_dir, exist_ok=True)
+        if torch.cuda.is_available():
+            # Reset per epoch so cand_select evaluation peaks from the previous
+            # epoch cannot contaminate the training-VRAM watermark.
+            torch.cuda.reset_peak_memory_stats(0)
         peft_model.train()
         rng.shuffle(encoded)
         total_loss = 0.0
@@ -1935,7 +2035,13 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
         del optimizer
         avg_loss = total_loss / max(steps, 1)
         history.append(round(avg_loss, 4))
-        print(f"  Epoch {ep + 1}/{epochs} | avg_loss={avg_loss:.4f} | last_lr={cur_lr:.2e} | CUDA MB={cuda_mem_mb(0)}")
+        peak_alloc_mb, peak_reserved_mb = cuda_peak_mem_mb(0)
+        train_peak_alloc_mb = max(train_peak_alloc_mb, peak_alloc_mb)
+        train_peak_reserved_mb = max(train_peak_reserved_mb, peak_reserved_mb)
+        print(
+            f"  Epoch {ep + 1}/{epochs} | avg_loss={avg_loss:.4f} | last_lr={cur_lr:.2e} "
+            f"| CUDA MB={cuda_mem_mb(0)} | train peak MB=({peak_alloc_mb}, {peak_reserved_mb})"
+        )
 
         # Save epoch snapshot
         peft_model.save_pretrained(ep_dir)
@@ -1974,6 +2080,8 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
         "gpu_mins": round(gpu_mins, 3),
         "loss_history": history,
         "n_encoded": len(encoded),
+        "peak_cuda_allocated_mb": round(train_peak_alloc_mb, 1) if train_peak_alloc_mb > 0 else None,
+        "peak_cuda_reserved_mb": round(train_peak_reserved_mb, 1) if train_peak_reserved_mb > 0 else None,
         "out_dir": out_dir,
         "selected_epoch": selected_epoch,
         "best_epoch_dir": best_epoch_dir,
