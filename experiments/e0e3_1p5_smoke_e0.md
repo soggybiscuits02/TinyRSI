@@ -261,7 +261,7 @@ Measured greedy throughput on v10 Kaggle T4: `3.12 s/task` overall (`540.5/170` 
     in a `PeftModel` whose wrapper is in train mode, but the wrapped base/decoder layers
     stayed in eval, silently disabling gradient checkpointing so every layer activation was
     retained. `prepare_model_for_kbit_training()` never calls `.train()`.
-  - **v3 fixes (implemented; 38/38 local tests pass):**
+  - **v3 fixes (implemented; 41/41 local tests pass):**
     1. **Training:** call `peft_model.train()` after `get_peft_model()`, assert
        `gradient_checkpointing` layers exist and are all in training mode (fail closed),
        use the supported `gradient_checkpointing_kwargs={"use_reentrant": False}` (removed
