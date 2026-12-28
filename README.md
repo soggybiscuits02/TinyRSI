@@ -67,7 +67,7 @@ the contribution is the **compute-aware recursive improvement controller** and t
 |---|-------|-------------------------|----------------|
 | 1 | **Weak-Verifier Ceiling** | A 4B model cannot reliably grade its own reasoning. Self-rewarding was demonstrated at 70B; small self-verifiers systematically misjudge corrections. | **ARDIV** — computational-asymmetry verification: brute-force oracle vs. fast candidate, differential falsification with deterministic counterexamples. |
 | 2 | **4B Capacity & Autophagy Wall** | Continually updating one weight set overwrites earlier skills; training purely on self-output collapses tail diversity. | **O-LoRA + Skill-Adapter Archive** — frozen base as immutable kernel; new skills factorized into near-orthogonal low-rank adapters, dynamically composed at inference. |
-| 3 | **Self-Play Plateau** | Unconstrained task generation wastes compute on trivial ($p\approx1$) or impossible ($p\approx0$) tasks where gradient signal $\approx 0$. | **Fisher Frontier + CE-SCoRe** — select tasks at $p\approx0.5$ (max Fisher information $p(1-p)$), spend search/repair compute only on the frontier. |
+| 3 | **Self-Play Plateau** | Unconstrained task generation wastes compute on trivial ($p\approx1$) or impossible ($p\approx0$) tasks where gradient signal $\approx 0$. | **Fisher Frontier + CE-SCoRe** — select tasks at $p\approx0.5$ (max natural-parameter Fisher information / reward variance $p(1-p)$), spend search/repair compute only on the frontier. |
 
 A fourth, meta-level limit — *a static recipe cannot adapt when the bottleneck shifts* — is addressed by the
 **Two-Level Meta-RSI controller** (contextual bandit over operators + bounded harness evolution).
@@ -85,7 +85,7 @@ untouched `promo_gate` the model never sees.
 
 ### B2 — O-LoRA: Orthogonal Skill-Subspace Factorization
 Treat the frozen base $\theta_0$ as an immutable OS kernel. Train each new skill adapter $A_k$ with an
-orthogonality penalty $\lambda_{\text{orth}}\sum_{i<k}\|A_i^\top A_k\|_F^2$ so new skills live in
+orthogonality penalty $\lambda_{\text{orth}}\sum_{i<k}\|A_i A_k^\top\|_F^2$ (row-space / input-subspace; $O(r^2)$ Gram form) so new skills live in
 near-orthogonal subspaces and do not overwrite prior ones. A rank-8 adapter is ~15–25 MB; a Kaggle notebook
 can archive 50+ adapters and compose only the top-$m$ at inference ($\theta_{\text{eff}} = \theta_0 + \sum_{i\in\text{TopK}}\alpha_i\Delta W_i$),
 scaling *effective* knowledge far past 4B parameters at 4B VRAM cost.
@@ -192,8 +192,11 @@ in the highest-leverage verifiable domain —
 | `sealed_final` | Locked until the run ends | Untouched generalization benchmark |
 | `anchor` | Fixed foundational suite | Non-regression check every generation |
 
-Every generation atomically checkpoints `(adapters/, ledger.json, experiences.jsonl, bandit.json)` to
-`/kaggle/working/tinyrsi_state/` so sessions resume seamlessly across the 9–12 h / 30 GPU-h-per-week limit.
+Every generation writes atomic per-generation artifacts (`adapters/`, `ledger.json`,
+`experiences.jsonl`, bandit state) under `/kaggle/working/tinyrsi_state/`. **Caveat:** the v0 Kaggle
+bootstrap cell currently initializes fresh state at kernel start and does not auto-load a previous
+ledger; resuming across the 9–12 h session cap requires downloading those artifacts and restoring
+them (automatic resume is not yet implemented).
 
 **First-run checkpoints to watch** (from `ledger.json`):
 1. **Discovery yield** — 20–40% of `dev_diag` in frontier or rescued by CE-SCoRe?

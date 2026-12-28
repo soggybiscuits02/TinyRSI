@@ -150,8 +150,10 @@ src/tinyrsi/
 - **GPU 0 (cuda:0):** 4-bit NF4 base + batched inference/rollouts (FP16, SDPA).
 - **GPU 1 (cuda:1, when available):** training / embedding isolation; `gc.collect()` +
   `torch.cuda.empty_cache()` between phases to avoid fragmentation.
-- **State root:** `/kaggle/working/tinyrsi_state/` — `(adapters/, ledger.json, experiences.jsonl, bandit.json)`
-  written atomically (write-temp-then-rename) every generation for cross-session resume.
+- **State root:** `/kaggle/working/tinyrsi_state/` — `(adapters/, ledger.json, experiences.jsonl,
+  bandit.json)` written atomically (write-temp-then-rename) every generation. Note: the v0 Kaggle
+  notebook initializes fresh state at kernel start; cross-session resume requires downloading these
+  artifacts and restoring them (auto-resume is not yet implemented).
 - **Oracle:** subprocess-isolated execution with timeout + resource limits; never in-process `exec`
   on untrusted candidate code in the training process.
 

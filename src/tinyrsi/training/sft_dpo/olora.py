@@ -2,7 +2,8 @@
 
 Frozen 4B base as immutable kernel; new skills factorize into low-rank adapters
 penalized toward orthogonality with prior skill subspaces:
-    L_total = L_task + lam_orth * sum_i ||A_i^T A_k||_F^2
+    L_total = L_task + lam_orth * sum_i ||A_i A_k^T||_F^2
+(i.e. row-space / input-subspace orthogonality; O(r^2) Gram matrices).
 See docs/mathematics.md §6 and docs/proofs.md P2.
 """
 

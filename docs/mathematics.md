@@ -55,11 +55,18 @@ comparison, with $\Delta R/C$ as a secondary diagnostic (see `docs/benchmarks.md
 ## 3. Fisher Frontier (Breakthrough 3)
 
 For a binary verifiable reward $r \in \{0,1\}$ with success probability $p(x)$ on task $x$,
-the Fisher information (equivalently, reward variance) is:
+the Bernoulli Fisher information w.r.t. the natural parameter $\eta=\operatorname{logit} p$ equals
+the reward variance, while w.r.t. the mean parameter $p$ it is $1/(p(1-p))$:
 
 $$
-\mathcal{I}(x) = p(x)\,(1-p(x)), \qquad \max_{p} \mathcal{I} = \tfrac14 \ \text{at}\ p=\tfrac12.
+\mathcal{I}(\eta) = \operatorname{Var}(r) = p(x)\,(1-p(x)),
+\qquad \mathcal{I}(p)=\frac{1}{p(1-p)},
+\qquad \max_{p} \mathcal{I}(\eta) = \tfrac14 \ \text{at}\ p=\tfrac12.
 $$
+
+For a REINFORCE score-function estimator with score $g$ and constant baseline $b$,
+$\operatorname{Var}((r-b)g\mid x)=p(1-p)\|g\|^2$: the natural-parameter Fisher information
+(reward variance) governs gradient SNR.
 
 Tasks with $p\approx 1$ (mastered) or $p\approx 0$ (impossible) carry ~zero gradient signal.
 With $K$ rollouts, $\hat p(x) = \frac1K\sum_k r_k(x)$, and utility:
@@ -184,7 +191,9 @@ $$
 \begin{aligned}
 & \text{(i)}\quad \text{paired bootstrap 95\% CI lower bound of } \Delta R_{\text{promo}} > 0,\\
 & \text{(ii)}\quad R_{\text{anchor}}(\text{cand}) \ge R_{\text{anchor}}(\text{parent}) - \epsilon_{\text{anchor}},\quad \epsilon_{\text{anchor}} = 0.04,\\
-& \text{(iii)}\quad \text{Diversity}(\mathcal{E}_g) \ge \tau_{\text{div}} \ \text{and synthetic ratio} \le \rho_{\max}.
+& \text{(iii)}\quad \text{Diversity}(\mathcal{E}_g) \ge \tau_{\text{div}},\\
+& \text{(iv)}\quad \text{synthetic ratio} \le \rho_{\max},\\
+& \text{(v)}\quad \text{external+replay ratio} \ge \beta_{\min}\quad (0.3).
 \end{aligned}
 $$
 

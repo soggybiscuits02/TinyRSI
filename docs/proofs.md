@@ -21,13 +21,15 @@ by tasks with $p(x) \approx \tfrac12$, and vanishes as $p \to 0$ or $p \to 1$.
   REINFORCE-style estimators; for SFT, interpreted as *label information*: a task with $p=1$
   provides no new information beyond what the model already produces).
 
-**Proof sketch.** The Fisher information of a Bernoulli family w.r.t. any smooth reparameterization
-through $p$ is $\mathcal{I}(p) = 1/(p(1-p))$ for the natural parameter, and the *variance* of the
-reward (the quantity governing gradient SNR in score-function estimators) is $p(1-p)$, maximized at
-$p=\tfrac12$ with value $\tfrac14$, and $\to 0$ at the boundaries. Hence, per rollout, frontier tasks
-carry maximal learning signal; mastered/impossible tasks carry ~none. The novelty factor
-$(1-\text{sim}(x,\mathcal{E}_{\text{archive}}))$ in $U(x)$ is a heuristic diversity correction, not
-part of the Fisher claim. ∎ (sketch)
+**Proof sketch.** For Bernoulli rewards, the Fisher information w.r.t. the *mean* parameter $p$ is
+$\mathcal{I}(p)=1/(p(1-p))$, while w.r.t. the *natural* (log-odds) parameter $\eta=\operatorname{logit}(p)$
+it is $\mathcal{I}(\eta)=p(1-p)$. The reward variance is also $\operatorname{Var}(r)=p(1-p)$,
+maximized at $p=\tfrac12$ with value $\tfrac14$, and $\to 0$ at the boundaries. For a REINFORCE
+score-function estimator with score $g$ and any constant baseline $b$,
+$\operatorname{Var}((r-b)g\mid x)=p(1-p)\|g\|^2$, exactly the Bernoulli reward variance. Hence, per
+rollout, frontier tasks carry maximal gradient SNR; mastered/impossible tasks carry ~none. The
+novelty factor $(1-\text{sim}(x,\mathcal{E}_{\text{archive}}))$ in $U(x)$ is a heuristic diversity
+correction, not part of the Fisher claim. ∎ (sketch)
 
 **Falsification test.** At matched GPU-minutes, Fisher-filtered training (keep $0<\hat p<1$, weight
 $1+4\hat p(1-\hat p)$) vs. uniform training on all verified tasks: if uniform $\ge$ Fisher on
@@ -37,25 +39,25 @@ $1+4\hat p(1-\hat p)$) vs. uniform training on all verified tasks: if uniform $\
 
 ## P2 — Orthogonal Interference Reduction (Breakthrough 2)
 
-**Claim.** If a new adapter's $A_k$ is exactly orthogonal to all prior $A_i$ ($i<k$), then the
-first-order change in prior-skill loss from training skill $k$ is zero.
+**Claim (P2′ — corrected).** Let $\Delta W_i=B_iA_i$ with $A_i\in\mathbb{R}^{r\times d_{\text{in}}}$,
+$B_i\in\mathbb{R}^{d_{\text{out}}\times r}$. (a) If $A_iA_k^\top=0$, then
+$\langle\Delta W_i,\Delta W_k\rangle_F=0$ for all $B_i,B_k$ (exact weight-space orthogonality).
+(b) With the soft penalty $\|A_iA_k^\top\|_F$,
+$|\langle\Delta W_i,\Delta W_k\rangle_F|\le \|B_i\|_F\|B_k\|_F\|A_iA_k^\top\|_F$.
+(c) Weight-update orthogonality does *not* by itself imply zero first-order loss interference
+unless the prior-loss gradient $G_i=\nabla_W\mathcal{L}_i$ is controlled.
 
-**Assumptions.**
-- (A1) LoRA update $\Delta W_i = B_i A_i$; loss $\mathcal{L}_i$ smooth in $\Delta W_i$.
-- (A2) First-order Taylor expansion around the pre-update weights.
+**Proof sketch.** By cyclicity of the trace,
+$\langle B_iA_i,B_kA_k\rangle_F=\operatorname{tr}(A_i^\top B_i^\top B_kA_k)
+=\operatorname{tr}((A_iA_k^\top)(B_k^\top B_i))$, which is zero when $A_iA_k^\top=0$ for any $B$
+factors. Cauchy–Schwarz and $\|B_i^\top B_k\|_F\le\|B_i\|_F\|B_k\|_F$ give (b). The first-order
+loss change is $\Delta\mathcal{L}_i\approx\langle G_i,\Delta W_k\rangle_F$; $G_i$ is not generally
+parallel to $\Delta W_i$, so exact update orthogonality is a weight-space non-overlap statement, not
+a no-forgetting guarantee. ∎
 
-**Proof sketch.** First-order change: $\Delta \mathcal{L}_i \approx \langle \nabla_{\Delta W_i}\mathcal{L}_i,\ \Delta W_k \rangle_F$.
-With $\Delta W_k = B_k A_k$ and $\Delta W_i = B_i A_i$, the inner product factors through
-$A_i A_k^\top$-type (input-subspace / row-space) terms; exact row-space orthogonality
-$A_i A_k^\top = 0$ kills the leading term under the standard low-rank factorization (the $B$ factors
-contribute only higher-order / cross terms in the exact statement — hence "first-order" and
-"reduction," not elimination). The penalty $\lambda_{\text{orth}}\sum_i \|A_i A_k^\top\|_F^2$ is the
-soft version: it bounds the residual inner product via Cauchy–Schwarz, so driving the penalty down
-drives interference down. ∎ (sketch)
-
-**Limits (honest).** Row-space orthogonality in $A$-space does not guarantee orthogonality in full weight
-space ($B$ factors, nonlinearities, shared MLP blocks). P2 is a *reduction* claim, not a no-forgetting
-guarantee.
+**Limits (honest).** Row-space orthogonality in $A$-space does not control output-space ($B$) overlap,
+nonlinearities, or shared MLP blocks, and it does not zero loss interference for arbitrary gradients.
+P2′ is a *reduction* claim (update overlap bounded by the penalty), not a no-forgetting guarantee.
 
 **Falsification test.** Across 10 sequential skill updates: O-LoRA + archive routing retains >95% of
 baseline anchor scores while sequential QLoRA (no penalty, monolithic) degrades. If O-LoRA $\approx$
@@ -106,8 +108,15 @@ distribution, while $\ge 0.3$ of the batch actively pulls *toward* verified exte
 Neither term is zero in general — hence the claim is a *bound + gate*, not a guarantee: the promotion
 gate measures realized drift and rejects candidates exceeding $\epsilon_{\text{anchor}}$. ∎ (sketch)
 
+**Empirical status note.** In the full v3 run, Gen 1 had an empty adapter archive, so
+$\lambda_{\text{orth}}\equiv0$; its anchor drift (0.733 → 0.667) is therefore not a test of P4's
+orthogonality term (it reflects overfitting ~52 examples at LR $1.5\times10^{-4}$ with
+canonical-only replay). Phase 1.5b adds $\lambda_{\text{base}}$, on-policy replay, lower LR, and
+retention-aware epoch selection; that verification run is pending.
+
 **Falsification test.** Track `anchor drift` across generations with/without replay and with/without
-$\lambda_{\text{orth}}$. If drift is identical across ablations, the mechanism is inert and should be removed.
+$\lambda_{\text{orth}}$ on a non-empty archive. If drift is identical across ablations, the mechanism
+is inert and should be removed.
 
 ---
 
@@ -137,9 +146,10 @@ across multiple domains. If fixed $\ge$ learned, the meta-controller contributio
 ## P6 — Promotion Gate Soundness (Governance)
 
 **Claim.** If the gate requires (i) paired-bootstrap CI lower bound $>0$ on $\Delta R_{\text{promo}}$,
-(ii) anchor non-regression within $\epsilon_{\text{anchor}}$, and (iii) diversity/synthetic caps,
-then promoted checkpoints improve generalization with controlled regression risk — *provided* the
-`promo_gate` batch is fresh per candidate and the evaluator is immutable.
+(ii) anchor non-regression within $\epsilon_{\text{anchor}}$, (iii) diversity/synthetic caps, and
+(iv) the external+replay floor, then promoted checkpoints improve generalization with controlled
+regression risk — *provided* the `promo_gate` batch is fresh per candidate, sufficiently powered,
+and the evaluator is immutable.
 
 **Assumptions.**
 - (A1) `promo_gate` batches are drawn fresh (rotating) and disjoint from all training/selection data.
@@ -151,7 +161,10 @@ regression on the foundational suite; (iii) blocks mode-collapse pathways (MAD) 
 pass accuracy gates while destroying diversity. Fresh batches (A1) limit adaptive overfitting to the
 gate; immutability (A2) blocks reward hacking of the evaluator itself. The conjunction is a
 *defense-in-depth* argument: each condition closes a distinct failure mode documented in the
-self-training-collapse literature. ∎ (sketch)
+self-training-collapse literature. **Power limit:** with paired binary outcomes and ~16%
+discordance, a one-sided 2.5% gate needs $n\approx170$ tasks to detect an ~8.6 pp effect at 80%
+power; $n\approx43$ only detects ~17 pp (see `docs/breakthroughs.md` §6). Freshness plus soundness
+does not rescue an underpowered gate. ∎ (sketch)
 
 **Falsification test.** Audit promoted checkpoints on `sealed_final` at run end: if promoted gains
 do not replicate on sealed data, the gate is overfitting/leaking and P6 fails in practice.

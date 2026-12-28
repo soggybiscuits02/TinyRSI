@@ -114,7 +114,8 @@ a diversity floor, a synthetic-data cap $\rho_{\max} \le 0.7$, and an external-a
 $0.3$. Comparisons use score-vs-GPU-hours curves at matched total compute $C_g$.
 
 \subsection{Fisher frontier}
-For binary verifiable rewards, reward variance (Fisher signal) is $p(1-p)$, maximized at
+For binary verifiable rewards, the natural-parameter Fisher information equals the reward
+variance $p(1-p)$ (the mean-parameter Fisher information is $1/(p(1-p))$), maximized at
 $p=\tfrac12$. With $K$ rollouts, utility is
 $U(x) = \hat p(x)(1-\hat p(x))\,(1-\text{sim}(x,\mathcal{E}_{\text{archive}}))$,
 and verified successes are weighted $w(x)=1+4\hat p(x)(1-\hat p(x))$.
@@ -136,7 +137,7 @@ $(x, y_{\text{fail}}, \text{err} \to y_{\text{fix}})$.
 \subsection{O-LoRA orthogonal factorization}
 With frozen base $\theta_0$ and skill adapters $\Delta W_i = B_i A_i$:
 \begin{equation}
-\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{task}}(A_k,B_k) + \lambda_{\text{orth}}\sum_{i<k}\|A_i^\top A_k\|_F^2,
+\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{task}}(A_k,B_k) + \lambda_{\text{orth}}\sum_{i<k}\|A_i A_k^\top\|_F^2,
 \qquad
 \theta_{\text{eff}} = \theta_0 + \sum_{i\in\text{TopK}}\alpha_i \Delta W_i.
 \end{equation}
@@ -160,9 +161,11 @@ GPU-minutes on \texttt{promo\_gate}.
 \end{proposition}
 
 \begin{proposition}[Orthogonal interference reduction]
-Exact $A$-space orthogonality zeroes first-order interference between skills; the soft penalty
-bounds residual interference via Cauchy--Schwarz. \emph{Falsification:} 10-skill sequential
-retention $>95\%$ for O-LoRA vs.\ sequential QLoRA.
+Exact row-space orthogonality $A_iA_k^\top=0$ implies exact weight-update orthogonality
+$\langle B_iA_i,B_kA_k\rangle_F=0$ for all $B$ factors, and the soft penalty bounds this inner
+product via Cauchy--Schwarz. It does not by itself zero loss interference for arbitrary prior-loss
+gradients. \emph{Falsification:} 10-skill sequential retention $>95\%$ for O-LoRA vs.\ sequential
+QLoRA.
 \end{proposition}
 
 \begin{proposition}[ARDIV soundness]

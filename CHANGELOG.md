@@ -1,4 +1,22 @@
 # Changelog
+## 0.0.12 — Breakthroughs treatise (PhD-level documentation) + notation/rigor fixes
+- Rewrote `docs/breakthroughs.md` as a self-contained, publication-grade treatise: epistemic-status
+  legend and claim ledger; formal state/objective/gate setting; deep treatments of B1 (ARDIV
+  conditional soundness, reliability bound, VMAC traps), B2 (corrected Proposition P2′: exact
+  row-space orthogonality ⇒ exact weight-update orthogonality, Cauchy–Schwarz soft bound, trace
+  identity memory derivation), B3 (Bernoulli Fisher geometry, REINFORCE variance, finite-$K$
+  plug-in bias, early-stop $\hat p$ bias derivation), B4 (UCB regret limits, reward-scale audit,
+  single-arm 1.5b caveat); gate power analysis with v3 exact paired-binomial count validation;
+  Phase 1 → Phase 1.5 v3 negative results and mechanism-attribution discipline; governance as
+  applied epistemology; threats to validity; glossary; appendices (artifacts, architectural flaws
+  A1–A9, verification tables, claim→test map).
+- Fixed notation/rigor drift: `docs/proofs.md` P1 Fisher-info wording (natural parameter vs mean
+  parameter), P2 corrected to P2′ (row-space ↔ weight-space orthogonality, first-order loss caveat),
+  P4/P6 empirical/power notes; `docs/mathematics.md` §3 and gate §8 (G4/G5 added); `README.md` B2
+  formula and O-LoRA row-space statement; checkpoint/resume caveat (`README.md`, `docs/architecture.md`);
+  `paper/main.tex` O-LoRA formula, Fisher wording, P2 proposition; `olora.py` docstring.
+- Documentation only (plus docstring): no training-code changes; 83/83 tests remain expected passing.
+
 ## 0.0.11 — Full v3 triage (no promotion) + Phase 1.5b remediation (drift control, gate power, non-thinking repair, mine cache)
 - **Full v3 run (`RUN_GENERATIONS=3`, kernelId 154835226) hit the Kaggle 12 h session cap (`cancelAcknowledged`) during Gen 3, after Gen 2 completed.** No generation promoted; no RSI claim. Both completed generations passed G3/G4/G5 and failed G1/G2:
   - Gen 1 (`FISHER_REPAIR_OLORA`, k=4): promo batch0 N=43, parent 31/43 (0.721) → cand 34/43 (0.791), delta `+0.0698`, 95% CI `[-0.0465, +0.1860]` → G1 fail; anchor 0.733→0.667 → G2 fail. Training loss 0.443→0.182→0.126 on 53 examples (36 synth + 17 replay), `mine=198.6 min`, `train=17.2 min`, `gate=8.3 min`; peak reserved 6,226.4 MB. Stage C repair 0/35 (35/35 truncated); Option B rescue 20/119 wins. `cand_select` 0.533→0.567 (+2/60, epoch 2).
