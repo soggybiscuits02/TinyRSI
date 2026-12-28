@@ -9,25 +9,25 @@
 
 | Symbol | Meaning |
 |--------|---------|
-| $\theta_g$ | Model state at generation $g$ (frozen base $\theta_0$ + promoted adapter set) |
-| $H_g$ | Harness state: prompts, memory, decoding, search parameters, tool schemas |
-| $\mathcal{E}_g$ | Experience pool: tasks, traces, failures, corrections with provenance |
-| $\pi_g$ | Improvement policy (meta-controller) at generation $g$ |
-| $V_{\text{sealed}}$ | Independent evaluator: oracle + splits + gate (immutable) |
-| $D_{\text{dev}}, D_{\text{sel}}, D_{\text{promo}}, D_{\text{sealed}}, D_{\text{anchor}}$ | The 4-tier splits + anchor suite |
-| $R(\theta; D)$ | Performance (e.g., greedy pass@1) of $\theta$ on distribution $D$ |
-| $C_g$ | Total compute of generation $g$ in GPU-minutes (generation + verification + training) |
-| $a_g \in \mathcal{A}$ | Operator selected at generation $g$ |
+| $`\theta_g`$ | Model state at generation $`g`$ (frozen base $`\theta_0`$ + promoted adapter set) |
+| $`H_g`$ | Harness state: prompts, memory, decoding, search parameters, tool schemas |
+| $`\mathcal{E}_g`$ | Experience pool: tasks, traces, failures, corrections with provenance |
+| $`\pi_g`$ | Improvement policy (meta-controller) at generation $`g`$ |
+| $`V_{\text{sealed}}`$ | Independent evaluator: oracle + splits + gate (immutable) |
+| $`D_{\text{dev}}, D_{\text{sel}}, D_{\text{promo}}, D_{\text{sealed}}, D_{\text{anchor}}`$ | The 4-tier splits + anchor suite |
+| $`R(\theta; D)`$ | Performance (e.g., greedy pass@1) of $`\theta`$ on distribution $`D`$ |
+| $`C_g`$ | Total compute of generation $`g`$ in GPU-minutes (generation + verification + training) |
+| $`a_g \in \mathcal{A}`$ | Operator selected at generation $`g`$ |
 
 Operator set:
-$\mathcal{A} = \{\text{CONTEXT\_EDIT}, \text{TASK\_GEN}, \text{SEARCH\_DISTILL}, \text{SFT\_REPLAY}, \text{VST\_DPO}, \text{RLVR\_ARM}, \text{STOP}\}$.
+$`\mathcal{A} = \{\text{CONTEXT\_EDIT}, \text{TASK\_GEN}, \text{SEARCH\_DISTILL}, \text{SFT\_REPLAY}, \text{VST\_DPO}, \text{RLVR\_ARM}, \text{STOP}\}`$.
 
 ---
 
 ## 2. The Optimization Objective
 
-At generation $g$, the controller selects $a_g \sim \pi_g(\cdot \mid s_g)$ and an intervention
-$\Delta(\theta_g, H_g)$ to maximize **verified generalization gain per unit compute**:
+At generation $`g`$, the controller selects $`a_g \sim \pi_g(\cdot \mid s_g)`$ and an intervention
+$`\Delta(\theta_g, H_g)`$ to maximize **verified generalization gain per unit compute**:
 
 $$
 \max_{\pi_g,\; a_g,\; \Delta}\quad
@@ -46,17 +46,17 @@ $$
 $$
 
 **Why a ratio, not raw gain?** A system that gains +0.5 points for 10 GPU-hours is worse than one that
-gains +0.4 points for 1 GPU-hour. However, a single $\Delta R / C$ ratio is noisy when gains are tiny —
+gains +0.4 points for 1 GPU-hour. However, a single $`\Delta R / C`$ ratio is noisy when gains are tiny —
 TinyRSI therefore reports the full **score-vs-GPU-hours curve** (area under curve) as the primary
-comparison, with $\Delta R/C$ as a secondary diagnostic (see `docs/benchmarks.md`).
+comparison, with $`\Delta R/C`$ as a secondary diagnostic (see `docs/benchmarks.md`).
 
 ---
 
 ## 3. Fisher Frontier (Breakthrough 3)
 
-For a binary verifiable reward $r \in \{0,1\}$ with success probability $p(x)$ on task $x$,
-the Bernoulli Fisher information w.r.t. the natural parameter $\eta=\operatorname{logit} p$ equals
-the reward variance, while w.r.t. the mean parameter $p$ it is $1/(p(1-p))$:
+For a binary verifiable reward $`r \in \{0,1\}`$ with success probability $`p(x)`$ on task $`x`$,
+the Bernoulli Fisher information w.r.t. the natural parameter $`\eta = \mathrm{logit}\ p`$ equals
+the reward variance, while w.r.t. the mean parameter $`p`$ it is $`1/(p(1-p))`$:
 
 $$
 \mathcal{I}(\eta) = \operatorname{Var}(r) = p(x)\,(1-p(x)),
