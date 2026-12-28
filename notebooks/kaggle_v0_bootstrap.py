@@ -62,6 +62,7 @@ import math
 import platform
 import random
 import re
+import ast
 import shutil
 import threading
 import time
@@ -141,6 +142,13 @@ LR = 5e-5
 WEIGHT_DECAY = 0.1
 LAM_ORTH = 0.05          # penalty vs prior promoted adapters (0 in gen 1 with empty archive)
 LAM_BASE = 0.01          # base-anchor L2 penalty on ||B @ A||_F^2 (bounds drift from theta_0)
+# DPO + KL-Replay cached Arm A hyperparameters (see docs/breakthroughs.md §15)
+LR_DPO = 2e-5            # lower LR for DPO to preserve anchor
+LAM_BASE_DPO = 0.05      # stronger base-anchor penalty (0.01 let drift climb 0.09→0.35→0.41)
+DPO_BETA = 0.1           # DPO temperature: amplifies logical delta between y+ and y-
+LAM_NLL = 0.05           # light NLL on y+ to prevent DPO likelihood displacement
+LAM_KL = 0.25            # token-level KL on replay to lock base anchor distribution
+TOP_K_KL = 64            # top-K reference probs for low-VRAM KL approximation
 GRAD_ACCUM = 4
 REPLAY_FRACTION = 0.45   # canonical human external replay per synthetic example
 ON_POLICY_REPLAY_TARGET = 40  # Stage A verified greedy solutions (own token distribution)
@@ -1996,9 +2004,9 @@ def assemble_training_batch(synth_examples, external_pool, on_policy_pool, gen, 
     external_ratio = n_replay / total
     human_external_ratio = len(external_replay) / total
     distinct_ratio = len({ex["completion"] for ex in synth_examples}) / max(n_synth, 1)
-    if synthetic_ratio > SYNTHETIC_CAP or external_ratio < EXTERNAL_MIN:
+    if synthetic_ratio > SYNTHETIC_CAP or human_external_ratio < EXTERNAL_MIN:
         raise RuntimeError(
-            f"Data mix violates G4/G5: synth={synthetic_ratio:.3f}, external={external_ratio:.3f}"
+            f"Data mix violates G4/G5: synth={synthetic_ratio:.3f}, human_external={human_external_ratio:.3f}"
         )
     mix = {
         "n_synth": n_synth,
@@ -2070,6 +2078,470 @@ def lora_base_drift(peft_model):
     if total is None:
         return torch.tensor(0.0, device=DEVICE)
     return total
+
+
+def ast_normalize_code(code: str) -> str:
+    """Strip markdown fences, remove docstrings via AST, unparse for uniform format.
+
+    Verified safe on all 166 mined_gen1.jsonl entries (round-trip parses, no __doc__ refs,
+    37/37 behavioral equivalence under verify_evalplus). Eliminates the docstring-vs-raw-code
+    format clash that caused logit churn in 1p5b_verify1.
+    """
+    s = code.strip()
+    if s.startswith("```python"):
+        s = s[len("```python"):]
+    elif s.startswith("```"):
+        s = s[len("```"):]
+    if s.endswith("```"):
+        s = s[:-3]
+    s = s.strip()
+    if not s:
+        return s
+    tree = ast.parse(s)
+
+    class _DocstringRemover(ast.NodeTransformer):
+        @staticmethod
+        def _strip_body(body):
+            i = 0
+            while i < len(body):
+                stmt = body[i]
+                if (
+                    isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, str)
+                ):
+                    body.pop(i)
+                else:
+                    i += 1
+            return body
+
+        def visit_Module(self, node):
+            self._strip_body(node.body)
+            self.generic_visit(node)
+            return node
+
+        def visit_FunctionDef(self, node):
+            self._strip_body(node.body)
+            self.generic_visit(node)
+            return node
+
+        def visit_AsyncFunctionDef(self, node):
+            self._strip_body(node.body)
+            self.generic_visit(node)
+            return node
+
+        def visit_ClassDef(self, node):
+            self._strip_body(node.body)
+            self.generic_visit(node)
+            return node
+
+    _DocstringRemover().visit(tree)
+    ast.fix_missing_locations(tree)
+    return ast.unparse(tree)
+
+
+def sequence_log_probs(model, input_ids, labels):
+    """Sum of log-probs of completion tokens (where labels != -100).
+
+    input_ids: [1, T], labels: [1, T] with -100 for prompt/masked positions.
+    Returns scalar tensor: sum_t log P(y_t | x, y_<t).
+    """
+    out = model(input_ids=input_ids)
+    logits = out.logits  # [1, T, V]
+    shift_logits = logits[..., :-1, :]  # [1, T-1, V]
+    shift_labels = labels[..., 1:]  # [1, T-1]
+    log_probs = torch.log_softmax(shift_logits, dim=-1)  # [1, T-1, V]
+    token_log_probs = log_probs.gather(-1, shift_labels.unsqueeze(-1)).squeeze(-1)  # [1, T-1]
+    mask = (shift_labels != -100)
+    return (token_log_probs * mask).sum(dim=1)  # [1]
+
+
+def precompute_dpo_ref_data(peft_model, tokenizer, dpo_pairs, kl_replay_examples):
+    """Precompute reference data for DPO + KL-Replay using the frozen base model.
+
+    Runs ONE inference-mode pass with disable_adapter() over all pairs/examples.
+    Returns (ref_logps, kl_ref_data) where:
+      ref_logps: list of (ref_logp_pos, ref_logp_neg) scalar floats per DPO pair
+      kl_ref_data: list of (top64_probs, top64_indices, tail_mass) per KL-replay example
+    """
+    ref_logps = []
+    kl_ref_data = []
+
+    with torch.inference_mode():
+        with peft_model.disable_adapter():
+            peft_model.eval()
+            # ---- DPO pairs: ref log-probs for y+ and y- ----
+            for pair in dpo_pairs:
+                pos_ids = torch.tensor(pair["pos_input_ids"], dtype=torch.long).unsqueeze(0).to(DEVICE)
+                pos_labels = torch.tensor(pair["pos_labels"], dtype=torch.long).unsqueeze(0).to(DEVICE)
+                neg_ids = torch.tensor(pair["neg_input_ids"], dtype=torch.long).unsqueeze(0).to(DEVICE)
+                neg_labels = torch.tensor(pair["neg_labels"], dtype=torch.long).unsqueeze(0).to(DEVICE)
+                ref_logp_pos = float(sequence_log_probs(peft_model, pos_ids, pos_labels))
+                ref_logp_neg = float(sequence_log_probs(peft_model, neg_ids, neg_labels))
+                ref_logps.append((ref_logp_pos, ref_logp_neg))
+                del pos_ids, pos_labels, neg_ids, neg_labels
+
+            # ---- KL-replay examples: top-64 reference probs + indices + tail mass ----
+            for ex in kl_replay_examples:
+                ids = torch.tensor(ex["input_ids"], dtype=torch.long).unsqueeze(0).to(DEVICE)
+                labels = torch.tensor(ex["labels"], dtype=torch.long).unsqueeze(0).to(DEVICE)
+                out = peft_model(input_ids=ids)
+                logits = out.logits  # [1, T, V]
+                shift_logits = logits[..., :-1, :]  # [1, T-1, V]
+                shift_labels = labels[..., 1:]  # [1, T-1]
+                # Completion positions only
+                comp_mask = (shift_labels != -100)  # [1, T-1]
+                comp_logits = shift_logits[0][comp_mask[0]]  # [T_comp, V]
+                comp_labels = shift_labels[0][comp_mask[0]]  # [T_comp]
+                # Top-64 per completion position
+                probs = torch.softmax(comp_logits.float(), dim=-1)  # [T_comp, V] fp32 for stability
+                top_probs, top_indices = torch.topk(probs, TOP_K_KL, dim=-1)  # [T_comp, 64]
+                tail_mass = 1.0 - top_probs.sum(dim=-1)  # [T_comp]
+                kl_ref_data.append((
+                    top_probs.half().cpu(),  # fp16 for storage
+                    top_indices.cpu(),
+                    tail_mass.half().cpu(),
+                ))
+                del ids, labels, out, logits, shift_logits, shift_labels, comp_mask
+                del comp_logits, comp_labels, probs, top_probs, top_indices, tail_mass
+
+            peft_model.train()
+
+    return ref_logps, kl_ref_data
+
+
+def train_dpo_kl_replay_lora(
+    base_model, tokenizer, dpo_pairs, kl_replay_examples, ref_logps, kl_ref_data,
+    archive_dirs, out_dir, epochs=3, lr=LR_DPO, weight_decay=WEIGHT_DECAY, seed=SEED,
+    lam_base=LAM_BASE_DPO, cand_select_tasks=None, retention_tasks=None,
+    parent_cand_select_pass1=None, parent_select_pass1=None, parent_retention_pass1=None,
+):
+    """Train a LoRA adapter with DPO + KL-Replay + base-anchor drift.
+
+    Loss per step:
+      L = L_DPO(β=0.1) + LAM_NLL * L_NLL(y+) + LAM_KL * KL(π_θ||π_ref) + lam_base * ||BA||_F^2
+
+    DPO pairs provide (y+, y-) preference data with precomputed ref_logps.
+    KL-replay examples provide anchor preservation via token-level KL against
+    precomputed top-64 reference probs + tail bucket (0 extra forward passes in training).
+    """
+    t0 = time.time()
+    base_model.config.use_cache = False
+    gc_kwargs = {"use_reentrant": False}
+    try:
+        model = prepare_model_for_kbit_training(
+            base_model, use_gradient_checkpointing=True, gradient_checkpointing_kwargs=gc_kwargs
+        )
+    except TypeError:
+        model = prepare_model_for_kbit_training(base_model, use_gradient_checkpointing=True)
+    lora_cfg = LoraConfig(
+        r=LORA_R,
+        lora_alpha=LORA_ALPHA,
+        target_modules=TARGET_MODULES,
+        lora_dropout=LORA_DROPOUT,
+        bias="none",
+        task_type="CAUSAL_LM",
+    )
+    peft_model = get_peft_model(model, lora_cfg)
+    peft_model.train()
+    gc_layers = [m for m in peft_model.modules() if getattr(m, "gradient_checkpointing", False)]
+    if not gc_layers:
+        raise RuntimeError("Gradient checkpointing is not enabled on any decoder layer; refusing to train")
+    if not all(m.training for m in gc_layers):
+        raise RuntimeError("Gradient-checkpointed layers are not in training mode; refusing to train")
+    print(
+        f"  DPO Training setup | gc_layers={len(gc_layers)} | train_mode={peft_model.training} "
+        f"| CUDA allocated/reserved MB={cuda_mem_mb(0)}"
+    )
+    prior_A = collect_prior_lora_A(archive_dirs)
+
+    trainable = [p for p in peft_model.parameters() if p.requires_grad]
+    if not trainable:
+        raise RuntimeError("No trainable LoRA parameters after get_peft_model")
+
+    # ---- Encode DPO pairs and KL-replay examples ----
+    encoded = []  # list of dicts: {"type": "dpo"|"kl_replay", ...}
+    rng = random.Random(seed)
+
+    for i, pair in enumerate(dpo_pairs):
+        ref_logp_pos, ref_logp_neg = ref_logps[i]
+        # Tokenize prompt + y+
+        p_txt = _chat_template(pair["prompt"], enable_thinking=False)
+        pos_full_txt = p_txt + pair["y+"] + tokenizer.eos_token
+        neg_full_txt = p_txt + pair["y-"] + tokenizer.eos_token
+        p_ids = tokenizer(p_txt, add_special_tokens=False)["input_ids"]
+        pos_f_ids = tokenizer(pos_full_txt, add_special_tokens=False, truncation=True, max_length=MAX_SEQ_LEN)["input_ids"]
+        neg_f_ids = tokenizer(neg_full_txt, add_special_tokens=False, truncation=True, max_length=MAX_SEQ_LEN)["input_ids"]
+        if len(pos_f_ids) <= len(p_ids) or len(neg_f_ids) <= len(p_ids):
+            continue
+        pos_labels = [-100] * len(p_ids) + pos_f_ids[len(p_ids):]
+        neg_labels = [-100] * len(p_ids) + neg_f_ids[len(p_ids):]
+        encoded.append({
+            "type": "dpo",
+            "pos_input_ids": pos_f_ids,
+            "pos_labels": pos_labels,
+            "neg_input_ids": neg_f_ids,
+            "neg_labels": neg_labels,
+            "ref_logp_pos": ref_logp_pos,
+            "ref_logp_neg": ref_logp_neg,
+            "weight": float(pair.get("weight", 1.0)),
+            "prompt_len": len(p_ids),
+        })
+
+    for i, ex in enumerate(kl_replay_examples):
+        top64_probs, top64_indices, tail_mass = kl_ref_data[i]
+        p_txt = _chat_template(ex["prompt"], enable_thinking=False)
+        full_txt = p_txt + ex["completion"] + tokenizer.eos_token
+        p_ids = tokenizer(p_txt, add_special_tokens=False)["input_ids"]
+        f_ids = tokenizer(full_txt, add_special_tokens=False, truncation=True, max_length=MAX_SEQ_LEN)["input_ids"]
+        if len(f_ids) <= len(p_ids):
+            continue
+        labels = [-100] * len(p_ids) + f_ids[len(p_ids):]
+        encoded.append({
+            "type": "kl_replay",
+            "input_ids": f_ids,
+            "labels": labels,
+            "top64_probs": top64_probs,
+            "top64_indices": top64_indices,
+            "tail_mass": tail_mass,
+            "weight": float(ex.get("weight", 1.0)),
+            "prompt_len": len(p_ids),
+        })
+
+    if not encoded:
+        raise RuntimeError("No trainable examples remained after tokenization")
+
+    steps_per_epoch = max(1, math.ceil(len(encoded) / GRAD_ACCUM))
+    total_steps = steps_per_epoch * epochs
+    warmup_steps = max(total_steps // 10, 1)
+    global_step = 0
+
+    best_epoch_dir = None
+    best_epoch_score = -1e9
+    best_epoch_pass1 = -1.0
+    best_select_pass1 = None
+    best_retention_pass1 = None
+    selected_epoch = None
+    epoch_scores = []
+    history = []
+    task_history = []
+    drift_history = []
+    train_peak_alloc_mb = 0.0
+    train_peak_reserved_mb = 0.0
+
+    kl_data_idx = 0  # index into kl_ref_data for kl_replay items
+
+    for ep in range(epochs):
+        ep_dir = f"{out_dir}/epoch_{ep + 1}"
+        os.makedirs(ep_dir, exist_ok=True)
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats(0)
+        peft_model.train()
+        rng.shuffle(encoded)
+        total_loss = 0.0
+        total_dpo_loss = 0.0
+        total_nll_loss = 0.0
+        total_kl_loss = 0.0
+        total_drift = 0.0
+        steps = 0
+        cur_lr = lr
+        optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=weight_decay)
+        optimizer.zero_grad(set_to_none=True)
+
+        for step, item in enumerate(encoded):
+            if item["type"] == "dpo":
+                # ---- DPO forward: policy log-probs for y+ and y- ----
+                pos_ids = torch.tensor(item["pos_input_ids"], dtype=torch.long).unsqueeze(0).to(DEVICE)
+                pos_labels = torch.tensor(item["pos_labels"], dtype=torch.long).unsqueeze(0).to(DEVICE)
+                neg_ids = torch.tensor(item["neg_input_ids"], dtype=torch.long).unsqueeze(0).to(DEVICE)
+                neg_labels = torch.tensor(item["neg_labels"], dtype=torch.long).unsqueeze(0).to(DEVICE)
+
+                policy_logp_pos = sequence_log_probs(peft_model, pos_ids, pos_labels)
+                policy_logp_neg = sequence_log_probs(peft_model, neg_ids, neg_labels)
+
+                # DPO loss: -log σ(β * ((logp_θ(y+) - logp_ref(y+)) - (logp_θ(y-) - logp_ref(y-))))
+                logit_pos = policy_logp_pos - item["ref_logp_pos"]
+                logit_neg = policy_logp_neg - item["ref_logp_neg"]
+                dpo_logit = DPO_BETA * (logit_pos - logit_neg)
+                dpo_loss = -torch.log(torch.sigmoid(dpo_logit))
+
+                # NLL on y+ (negative log likelihood under policy)
+                nll_loss = -policy_logp_pos
+
+                loss = dpo_loss + LAM_NLL * nll_loss
+                total_dpo_loss += dpo_loss.item()
+                total_nll_loss += nll_loss.item()
+
+                del pos_ids, pos_labels, neg_ids, neg_labels
+
+            elif item["type"] == "kl_replay":
+                # ---- KL-Replay forward: policy log-probs + precomputed top-64 ref ----
+                ids = torch.tensor(item["input_ids"], dtype=torch.long).unsqueeze(0).to(DEVICE)
+                labels = torch.tensor(item["labels"], dtype=torch.long).unsqueeze(0).to(DEVICE)
+                out = peft_model(input_ids=ids)
+                logits = out.logits  # [1, T, V]
+                shift_logits = logits[..., :-1, :]  # [1, T-1, V]
+                shift_labels = labels[..., 1:]  # [1, T-1]
+                log_probs = torch.log_softmax(shift_logits, dim=-1)  # [1, T-1, V]
+                comp_mask = (shift_labels != -100)[0]  # [T-1]
+                comp_log_probs = log_probs[0][comp_mask]  # [T_comp, V]
+                comp_labels = shift_labels[0][comp_mask]  # [T_comp]
+
+                # Get precomputed ref data for this example
+                top64_probs = item["top64_probs"].to(DEVICE).float()  # [T_comp, 64]
+                top64_indices = item["top64_indices"].to(DEVICE)  # [T_comp, 64]
+                tail_mass = item["tail_mass"].to(DEVICE).float()  # [T_comp]
+
+                # Policy probs at reference top-64 indices
+                policy_top_logp = comp_log_probs.gather(-1, top64_indices.unsqueeze(-1)).squeeze(-1)  # [T_comp, 64]
+                policy_top_probs = torch.exp(policy_top_logp)  # [T_comp, 64]
+
+                # KL contribution from top-64 indices
+                kl_top = torch.sum(
+                    policy_top_probs * (policy_top_logp - torch.log(top64_probs + 1e-12)),
+                    dim=-1,
+                )  # [T_comp]
+
+                # KL contribution from tail bucket
+                policy_tail_mass = 1.0 - policy_top_probs.sum(dim=-1)  # [T_comp]
+                kl_tail = torch.where(
+                    (policy_tail_mass > 0) & (tail_mass > 0),
+                    policy_tail_mass * (torch.log(policy_tail_mass + 1e-12) - torch.log(tail_mass + 1e-12)),
+                    torch.zeros_like(policy_tail_mass),
+                )  # [T_comp]
+
+                kl_loss = (kl_top + kl_tail).mean()
+                loss = LAM_KL * kl_loss
+                total_kl_loss += kl_loss.item()
+
+                del ids, labels, out, logits, shift_logits, shift_labels, log_probs
+                del comp_mask, comp_log_probs, comp_labels
+                del top64_probs, top64_indices, tail_mass
+                del policy_top_logp, policy_top_probs, kl_top, policy_tail_mass, kl_tail
+
+            # ---- Base-anchor drift penalty ----
+            base_drift = lora_base_drift(peft_model) if lam_base > 0 else torch.tensor(0.0, device=DEVICE)
+            cur_lr = _cosine_lr_schedule(lr, global_step, total_steps, warmup_steps)
+            for pg in optimizer.param_groups:
+                pg["lr"] = cur_lr
+            raw_loss = loss + lam_base * base_drift
+            loss_scaled = raw_loss / GRAD_ACCUM
+            loss_scaled.backward()
+            total_loss += float(raw_loss.detach().item())
+            total_drift += float(base_drift.detach().item())
+            steps += 1
+            if (step + 1) % GRAD_ACCUM == 0 or (step + 1) == len(encoded):
+                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                global_step += 1
+            del raw_loss, loss_scaled, base_drift
+            if item["type"] == "dpo":
+                del dpo_loss, nll_loss, loss
+            elif item["type"] == "kl_replay":
+                del kl_loss, loss
+
+        optimizer.zero_grad(set_to_none=True)
+        del optimizer
+        avg_loss = total_loss / max(steps, 1)
+        history.append(round(avg_loss, 4))
+        drift_history.append(round(total_drift / max(steps, 1), 4))
+        peak_alloc_mb, peak_reserved_mb = cuda_peak_mem_mb(0)
+        train_peak_alloc_mb = max(train_peak_alloc_mb, peak_alloc_mb)
+        train_peak_reserved_mb = max(train_peak_reserved_mb, peak_reserved_mb)
+        print(
+            f"  Epoch {ep + 1}/{epochs} | avg_loss={avg_loss:.4f} "
+            f"(dpo={total_dpo_loss/max(steps,1):.4f} nll={total_nll_loss/max(steps,1):.4f} "
+            f"kl={total_kl_loss/max(steps,1):.4f}) | drift={total_drift/max(steps,1):.4f} "
+            f"| last_lr={cur_lr:.2e} | CUDA MB={cuda_mem_mb(0)} | train peak MB=({peak_alloc_mb}, {peak_reserved_mb})"
+        )
+
+        # Save epoch snapshot
+        peft_model.save_pretrained(ep_dir)
+        print(f"  Saved epoch {ep + 1} snapshot -> {ep_dir}")
+
+        # Evaluate on cand_select (select + retention slices) if gating enabled
+        if cand_select_tasks is not None:
+            jobs = {f"epoch{ep + 1}_cand_select": (cand_select_tasks, MAX_NEW_TOKENS_SOLVE)}
+            if retention_tasks is not None:
+                jobs[f"epoch{ep + 1}_retention"] = (retention_tasks, MAX_NEW_TOKENS_SOLVE)
+            ep_eval = eval_with_adapter(ep_dir, jobs, enable_thinking=False)
+            sel_res = ep_eval[f"epoch{ep + 1}_cand_select"]
+            ep_select_pass1 = sel_res["pass@1"]
+            ep_retention_pass1 = None
+            if retention_tasks is not None:
+                ret_res = ep_eval[f"epoch{ep + 1}_retention"]
+                ep_retention_pass1 = ret_res["pass@1"]
+                ep_pass1 = (sel_res["passed"] + ret_res["passed"]) / max(len(cand_select_tasks) + len(retention_tasks), 1)
+            else:
+                ep_pass1 = ep_select_pass1
+            ep_score = _epoch_selection_score(ep_select_pass1, ep_retention_pass1, parent_retention_pass1)
+            epoch_scores.append({
+                "epoch": ep + 1,
+                "pass@1": round(ep_pass1, 4),
+                "select_pass@1": round(ep_select_pass1, 4),
+                "retention_pass@1": round(ep_retention_pass1, 4) if ep_retention_pass1 is not None else None,
+                "selection_score": round(ep_score, 4),
+                "dir": ep_dir,
+            })
+            print(
+                f"  Epoch {ep + 1} cand_select pass@1: {ep_pass1:.3f} "
+                f"(select={ep_select_pass1:.3f}, retention={ep_retention_pass1 if ep_retention_pass1 is None else round(ep_retention_pass1, 3)}, "
+                f"score={ep_score:.3f})"
+            )
+            if ep_score > best_epoch_score:
+                best_epoch_score = ep_score
+                best_epoch_pass1 = ep_pass1
+                best_select_pass1 = ep_select_pass1
+                best_retention_pass1 = ep_retention_pass1
+                best_epoch_dir = ep_dir
+                selected_epoch = ep + 1
+
+    # Export the selected epoch's adapter files at out_dir root
+    src_dir = best_epoch_dir if best_epoch_dir is not None else f"{out_dir}/epoch_{epochs}"
+    os.makedirs(out_dir, exist_ok=True)
+    for fname in os.listdir(src_dir):
+        src_path = os.path.join(src_dir, fname)
+        if os.path.isfile(src_path):
+            shutil.copy2(src_path, os.path.join(out_dir, fname))
+
+    if best_epoch_dir is not None:
+        print(f"Cand-select best: epoch {selected_epoch} at {best_epoch_dir} (pass@1={best_epoch_pass1:.3f})")
+    beat_parent = None
+    if parent_cand_select_pass1 is not None:
+        beat_parent = bool(best_epoch_dir is not None and best_epoch_pass1 > parent_cand_select_pass1)
+    elif best_epoch_dir is not None:
+        beat_parent = True
+
+    gpu_mins = (time.time() - t0) / 60.0
+    info = {
+        "gpu_mins": round(gpu_mins, 3),
+        "loss_history": history,
+        "task_loss_history": task_history,
+        "drift_history": drift_history,
+        "n_encoded": len(encoded),
+        "lr": lr,
+        "weight_decay": weight_decay,
+        "lam_base": lam_base,
+        "lam_orth": 0.0,
+        "peak_cuda_allocated_mb": round(train_peak_alloc_mb, 1) if train_peak_alloc_mb > 0 else None,
+        "peak_cuda_reserved_mb": round(train_peak_reserved_mb, 1) if train_peak_reserved_mb > 0 else None,
+        "out_dir": out_dir,
+        "selected_epoch": selected_epoch,
+        "best_epoch_dir": best_epoch_dir,
+        "selected_epoch_score": round(best_epoch_score, 4),
+        "best_cand_select_pass1": round(best_epoch_pass1, 4) if best_epoch_dir is not None else None,
+        "best_select_pass1": round(best_select_pass1, 4) if best_select_pass1 is not None else None,
+        "best_retention_pass1": round(best_retention_pass1, 4) if best_retention_pass1 is not None else None,
+        "parent_cand_select_pass1": round(parent_cand_select_pass1, 4) if parent_cand_select_pass1 is not None else None,
+        "parent_select_pass1": round(parent_select_pass1, 4) if parent_select_pass1 is not None else None,
+        "parent_retention_pass1": round(parent_retention_pass1, 4) if parent_retention_pass1 is not None else None,
+        "beat_parent_cand_select": beat_parent,
+        "epoch_scores": epoch_scores,
+        "train_mode": "dpo_kl_replay",
+    }
+    del peft_model
+    return info
 
 
 def train_orthogonal_lora(
@@ -2492,55 +2964,172 @@ else:
             save_json_atomic(f"{ROOT}/logs/ledger.json", ledger)
             continue
 
-        # ---- Assemble verified synthetic + external + on-policy replay batch ----
-        # Synthetic ratio <= 0.7 and external+replay >= 0.3 (governance G4/G5).
-        train_set, mix = assemble_training_batch(
-            synth_examples, REPLAY_POOL, fast_replay_all, gen
-        )
-        n_synth = mix["n_synth"]
-        n_replay = mix["n_replay"]
-        synthetic_ratio = mix["synthetic_ratio"]
-        external_ratio = mix["external_ratio"]
-        human_external_ratio = mix["human_external_ratio"]
-        distinct_ratio = mix["distinct_ratio"]
+        # ---- DPO + KL-Replay cached Arm A: build preference pairs + anchor pool ----
+        # Stage A already ran greedy on all dev_diag; synth_examples are tasks that
+        # failed Stage A but were solved by thinking/repair. We now generate y^-_greedy
+        # on-the-fly (~30s on T4) for the exact same prompts to get on-policy
+        # (x, y+_think, y-_greedy) preference pairs.
+        synth_prompts = [ex["prompt"] for ex in synth_examples]
+        neg_model = load_base_model()
+        try:
+            y_neg_raw = generate_prompts_sharded(
+                [neg_model], synth_prompts, batch_size=8,
+                max_new_tokens=MAX_NEW_TOKENS_SOLVE, temperature=0.0, enable_thinking=False,
+            )
+        finally:
+            del neg_model
+            clear_cuda_cache()
+
+        # Build DPO preference pairs: (prompt, y+, y-) with AST normalization
+        dpo_pairs = []
+        skipped_same = 0
+        for ex, y_neg_text in zip(synth_examples, y_neg_raw):
+            y_pos_raw = ex["completion"]
+            y_neg_code = extract_python_code(y_neg_text)
+            if not y_neg_code:
+                continue
+            # AST-normalize both sides for uniform format
+            try:
+                y_pos_norm = ast_normalize_code(y_pos_raw)
+                y_neg_norm = ast_normalize_code(y_neg_code)
+            except SyntaxError:
+                # y_neg has a syntax error; keep raw extracted code (don't crash normalizer)
+                y_pos_norm = ast_normalize_code(y_pos_raw)
+                y_neg_norm = f"```python\n{y_neg_code}\n```"
+            if y_pos_norm.strip() == y_neg_norm.strip():
+                skipped_same += 1
+                continue
+            dpo_pairs.append({
+                "prompt": ex["prompt"],
+                "y+": y_pos_norm,
+                "y-": y_neg_norm,
+                "weight": float(ex.get("weight", 1.0)),
+                "task_id": ex["task_id"],
+            })
         print(
-            f"Training batch: synth={n_synth} replay={n_replay} "
-            f"(external={mix['n_external_replay']} on_policy={mix['n_on_policy_replay']}) "
-            f"| synth_ratio={synthetic_ratio:.3f} external_ratio={external_ratio:.3f} "
-            f"human_external_ratio={human_external_ratio:.3f} distinct_ratio={distinct_ratio:.3f}"
+            f"DPO pairs: {len(dpo_pairs)} (skipped {skipped_same} where greedy==win) "
+            f"from {len(synth_examples)} synth examples"
+        )
+        if not dpo_pairs:
+            print("No DPO pairs; skipping training.")
+            controller.update(action, REJECT_REWARD_PER_MIN)
+            ledger.append({
+                "gen": gen, "action": action, "k_rollouts": k_roll, "stats": stats,
+                "n_synth": len(synth_examples), "n_replay": 0,
+                "n_external_replay": 0, "n_on_policy_replay": 0,
+                "synthetic_ratio": 0.0, "external_ratio": 0.0,
+                "human_external_ratio": 0.0, "distinct_ratio": 0.0,
+                "mine_mins": round(mine_mins, 3), "mine_cache_source": mine_cache_source,
+                "train_mins": 0.0, "gate_mins": 0.0, "total_mins": round(mine_mins, 3),
+                "cand_select": {"gate_enabled": CAND_SELECT_GATE, "beat_parent": False},
+                "promo_gate_skipped": True, "promoted": False,
+                "train_loss_history": [], "train_task_loss_history": [],
+                "train_drift_history": [],
+                "adapter_dir": cand_dir if 'cand_dir' in dir() else None,
+                "controller": {
+                    "counts": dict(controller.counts),
+                    "values": {k: round(v, 6) for k, v in controller.values.items()},
+                },
+            })
+            save_json_atomic(f"{ROOT}/logs/ledger.json", ledger)
+            continue
+
+        # ---- KL-Replay anchor pool: 40 on_policy_fast_replay + 35 human_external ----
+        # human_external_ratio = 35 / (37 + 40 + 35) = 0.3125 >= 0.30 (strict G5)
+        # synthetic_ratio = 37 / 112 = 0.330 <= 0.70 (G4)
+        on_policy_sample = random.Random(seed + gen).sample(
+            fast_replay_all, min(len(fast_replay_all), 40)
+        )
+        human_external_sample = random.Random(seed + gen + 100).sample(
+            REPLAY_POOL, min(len(REPLAY_POOL), 35)
+        )
+        kl_replay_examples = []
+        for ex in on_policy_sample:
+            try:
+                kl_replay_examples.append({
+                    "prompt": ex["prompt"],
+                    "completion": ast_normalize_code(ex["completion"]),
+                    "weight": float(ex.get("weight", 0.8)),
+                    "source": ex["source"],
+                    "task_id": ex["task_id"],
+                })
+            except SyntaxError:
+                continue
+        for ex in human_external_sample:
+            try:
+                kl_replay_examples.append({
+                    "prompt": ex["prompt"],
+                    "completion": ast_normalize_code(ex["completion"]),
+                    "weight": float(ex.get("weight", 0.8)),
+                    "source": ex["source"],
+                    "task_id": ex["task_id"],
+                })
+            except SyntaxError:
+                continue
+
+        n_synth = len(dpo_pairs)
+        n_kl_replay = len(kl_replay_examples)
+        n_human_external = len(human_external_sample)
+        total_train = n_synth + n_kl_replay
+        synthetic_ratio = n_synth / max(total_train, 1)
+        human_external_ratio = n_human_external / max(total_train, 1)
+        print(
+            f"KL-Replay pool: {n_kl_replay} (on_policy={len(on_policy_sample)}, "
+            f"human_external={n_human_external}) | "
+            f"synthetic_ratio={synthetic_ratio:.3f} human_external_ratio={human_external_ratio:.3f}"
         )
 
-        # ---- Cand-select gate: evaluate parent on select + retention slices ----
-        all_cand_select = SPLITS["cand_select"]
-        retain_tasks = all_cand_select[-CAND_SELECT_RETAIN_SIZE:]
-        select_tasks = all_cand_select[:-CAND_SELECT_RETAIN_SIZE]
-        parent_cs = eval_with_adapter(
-            parent_dir,
-            {
-                f"gen{gen}_parent_cand_select": (select_tasks, MAX_NEW_TOKENS_SOLVE),
-                f"gen{gen}_parent_retention": (retain_tasks, MAX_NEW_TOKENS_SOLVE),
-            },
-        )
-        parent_select_res = parent_cs[f"gen{gen}_parent_cand_select"]
-        parent_retain_res = parent_cs[f"gen{gen}_parent_retention"]
-        parent_select_pass1 = parent_select_res["pass@1"]
-        parent_retention_pass1 = parent_retain_res["pass@1"]
-        parent_cand_select_pass1 = (parent_select_res["passed"] + parent_retain_res["passed"]) / max(
-            len(select_tasks) + len(retain_tasks), 1
-        )
-        print(
-            f"Parent cand_select pass@1: {parent_cand_select_pass1:.3f} "
-            f"(select={parent_select_pass1:.3f} retain={parent_retention_pass1:.3f})"
-        )
+        # Strict G5: human_external_ratio >= 0.30 (counting only canonical human data)
+        if synthetic_ratio > SYNTHETIC_CAP or human_external_ratio < EXTERNAL_MIN:
+            print(
+                f"Data mix violates G4/G5: synth={synthetic_ratio:.3f}, "
+                f"human_external={human_external_ratio:.3f}; skipping training."
+            )
+            controller.update(action, REJECT_REWARD_PER_MIN)
+            ledger.append({
+                "gen": gen, "action": action, "k_rollouts": k_roll, "stats": stats,
+                "n_synth": n_synth, "n_replay": n_kl_replay,
+                "n_external_replay": n_human_external,
+                "n_on_policy_replay": len(on_policy_sample),
+                "synthetic_ratio": round(synthetic_ratio, 4),
+                "external_ratio": round((n_kl_replay) / max(total_train, 1), 4),
+                "human_external_ratio": round(human_external_ratio, 4),
+                "distinct_ratio": 1.0,
+                "mine_mins": round(mine_mins, 3), "mine_cache_source": mine_cache_source,
+                "train_mins": 0.0, "gate_mins": 0.0, "total_mins": round(mine_mins, 3),
+                "cand_select": {"gate_enabled": CAND_SELECT_GATE, "beat_parent": False},
+                "promo_gate_skipped": True, "promoted": False,
+                "train_loss_history": [], "train_task_loss_history": [],
+                "train_drift_history": [],
+                "adapter_dir": None,
+                "controller": {
+                    "counts": dict(controller.counts),
+                    "values": {k: round(v, 6) for k, v in controller.values.items()},
+                },
+            })
+            save_json_atomic(f"{ROOT}/logs/ledger.json", ledger)
+            continue
 
-        # ---- Train fresh O-LoRA candidate on a fresh frozen base ----
+        # ---- Precompute DPO reference data (one inference-mode pass, disable_adapter) ----
+        train_base = load_base_model()
+        try:
+            ref_logps, kl_ref_data = precompute_dpo_ref_data(
+                train_base, tokenizer, dpo_pairs, kl_replay_examples
+            )
+        finally:
+            del train_base
+            clear_cuda_cache()
+        print(f"Precomputed ref_logps: {len(ref_logps)} DPO pairs, kl_ref_data: {len(kl_ref_data)} replay examples")
+
+        # ---- Train fresh DPO + KL-Replay candidate on a fresh frozen base ----
         cand_dir = f"{ROOT}/adapters/gen_{gen}"
         train_base = load_base_model()
         try:
-            train_info = train_orthogonal_lora(
-                train_base, train_set, archive_dirs, cand_dir, epochs=EPOCHS, lr=LR,
-                lam_orth=LAM_ORTH, lam_base=LAM_BASE, weight_decay=WEIGHT_DECAY,
-                seed=SEED + gen, cand_select_tasks=select_tasks, retention_tasks=retain_tasks,
+            train_info = train_dpo_kl_replay_lora(
+                train_base, tokenizer, dpo_pairs, kl_replay_examples, ref_logps, kl_ref_data,
+                archive_dirs, cand_dir, epochs=3, lr=LR_DPO,
+                weight_decay=WEIGHT_DECAY, lam_base=LAM_BASE_DPO, seed=SEED + gen,
+                cand_select_tasks=select_tasks, retention_tasks=retain_tasks,
                 parent_cand_select_pass1=parent_cand_select_pass1,
                 parent_select_pass1=parent_select_pass1,
                 parent_retention_pass1=parent_retention_pass1,
@@ -2549,7 +3138,7 @@ else:
             del train_base
             clear_cuda_cache()
         train_mins = train_info["gpu_mins"]
-        print(f"Trained candidate adapter in {train_mins:.2f} min -> {cand_dir}")
+        print(f"Trained DPO candidate adapter in {train_mins:.2f} min -> {cand_dir}")
         cand_select_best_pass1 = train_info.get("best_cand_select_pass1")
         cand_select_beat_parent = train_info.get("beat_parent_cand_select")
         save_json_atomic(f"{ROOT}/logs/gen{gen}_train_info.json", train_info)

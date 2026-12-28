@@ -723,26 +723,19 @@ def test_assemble_training_batch_mixes_on_policy_replay_and_enforces_g4_g5():
         {"prompt": f"p{i}", "completion": f"```python\np{i}\n```", "weight": 0.8, "source": "on_policy_fast_replay"}
         for i in range(129)
     ]
-    train_set, mix = assemble(synth, ext, onp, gen=1)
-    assert mix["n_synth"] == 70
-    assert mix["n_on_policy_replay"] == 40
-    assert mix["n_external_replay"] == math.ceil(70 * 0.45)
-    assert mix["n_replay"] == mix["n_external_replay"] + 40
-    assert mix["synthetic_ratio"] <= 0.7 and mix["external_ratio"] >= 0.3
-    assert mix["human_external_ratio"] >= 0.2
-    assert len(train_set) == 70 + mix["n_replay"]
-    assert sum(1 for e in train_set if e["source"] == "on_policy_fast_replay") == 40
-    train_set2, _ = assemble(synth, ext, onp, gen=1)
-    assert [e["completion"] for e in train_set] == [e["completion"] for e in train_set2]
-    # Empty on-policy pool falls back to canonical external replay and still passes G4/G5.
+    # 70 synth + 32 external + 40 on_policy = 142; human_external = 32/142 = 0.225 < 0.30
+    # Strict G5 now counts only canonical human data toward the 0.30 floor.
+    with pytest.raises(RuntimeError, match="G4/G5"):
+        assemble(synth, ext, onp, gen=1)
+    # Empty on-policy pool: 70 synth + 32 external = 102; human_external = 32/102 = 0.314 >= 0.30 → PASS
     _, mix3 = assemble(synth, ext, [], gen=1)
-    assert mix3["n_on_policy_replay"] == 0 and mix3["external_ratio"] >= 0.3
-    # On-policy replay counts toward the G5 replay share; human-canonical share
-    # is reported separately and can be zero when only on-policy replay exists.
-    _, mix4 = assemble(synth, [], onp, gen=1)
-    assert mix4["n_external_replay"] == 0 and mix4["external_ratio"] >= 0.3
-    assert mix4["human_external_ratio"] == 0.0
-    # An entirely empty replay pool cannot satisfy G5 (synthetic-only fails G4).
+    assert mix3["n_on_policy_replay"] == 0
+    assert mix3["human_external_ratio"] >= 0.3
+    assert mix3["synthetic_ratio"] <= 0.7
+    # No external replay: 70 synth + 40 on_policy = 110; human_external = 0/110 = 0.0 < 0.30 → FAIL
+    with pytest.raises(RuntimeError, match="G4/G5"):
+        assemble(synth, [], onp, gen=1)
+    # An entirely empty replay pool cannot satisfy G4/G5 (synthetic-only fails G4).
     with pytest.raises(RuntimeError, match="G4/G5"):
         assemble(synth, [], [], gen=1)
 
