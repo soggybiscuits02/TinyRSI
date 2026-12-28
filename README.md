@@ -22,7 +22,7 @@
 - [Architecture at a Glance](#architecture-at-a-glance)
 - [Quickstart](#quickstart)
 - [Kaggle v0 Bootstrap](#kaggle-v0-bootstrap)
-- [Experiment Matrix E0–E8](#experiment-matrix-e08)
+- [Experiment Matrix E0–E8](#experiment-matrix-e0e8)
 - [Repository Structure](#repository-structure)
 - [Documentation](#documentation)
 - [Paper (LaTeX Litepaper)](#paper-latex-litepaper)
@@ -78,29 +78,29 @@ A fourth, meta-level limit — *a static recipe cannot adapt when the bottleneck
 
 ### B1 — ARDIV: Asymmetric Reduction & Differential Invariant Verification
 Instead of asking the 4B model "is this correct?", force every candidate into a dual-representation check:
-a naive $O(2^N)$/$O(N^3)$ reference solver + structural invariants vs. the fast candidate, compared over
-100+ fuzzed inputs. Any mismatch yields an exact, deterministic counterexample $x^*$ — a zero-hallucination
+a naive $`O(2^N)`$/$`O(N^3)`$ reference solver + structural invariants vs. the fast candidate, compared over
+100+ fuzzed inputs. Any mismatch yields an exact, deterministic counterexample $`x^*`$ — a zero-hallucination
 failure signal. Anchored against human-written unit tests on seed problems; every promotion must pass an
 untouched `promo_gate` the model never sees.
 
 ### B2 — O-LoRA: Orthogonal Skill-Subspace Factorization
-Treat the frozen base $\theta_0$ as an immutable OS kernel. Train each new skill adapter $A_k$ with an
-orthogonality penalty $\lambda_{\text{orth}}\sum_{i<k}\|A_i A_k^\top\|_F^2$ (row-space / input-subspace; $O(r^2)$ Gram form) so new skills live in
+Treat the frozen base $`\theta_0`$ as an immutable OS kernel. Train each new skill adapter $`A_k`$ with an
+orthogonality penalty $`\lambda_{\text{orth}} \sum_{i < k} \|A_i A_k^\top\|_F^2`$ (row-space / input-subspace; $`O(r^2)`$ Gram form) so new skills live in
 near-orthogonal subspaces and do not overwrite prior ones. A rank-8 adapter is ~15–25 MB; a Kaggle notebook
-can archive 50+ adapters and compose only the top-$m$ at inference ($\theta_{\text{eff}} = \theta_0 + \sum_{i\in\text{TopK}}\alpha_i\Delta W_i$),
+can archive 50+ adapters and compose only the top-$`m`$ at inference ($`\theta_{\text{eff}} = \theta_0 + \sum_{i \in \text{Top-}m} \alpha_i \Delta W_i`$),
 scaling *effective* knowledge far past 4B parameters at 4B VRAM cost.
 
 ### B3 — Fisher Frontier + Counterexample-Guided SCoRe (CE-SCoRe)
-Sample $K=4$–$8$ rollouts per task; score utility $U(x)=\hat p(x)(1-\hat p(x))\,(1-\text{sim}(x,\mathcal{E}_{\text{archive}}))$.
-Drop $p=1$/$p=0$ tasks from gradient updates; spend heavy test-time compute (beam/repair) exclusively on
-$0<\hat p<1$. For failures, feed the exact counterexample + execution trace back on-policy to generate a
-repaired rollout $y_{\text{fix}}$; if the oracle passes, train on *both* the amortized solution
-($x\to y_{\text{fix}}$) and the self-correction trace ($x,y_{\text{fail}},\text{err}\to y_{\text{fix}}$).
+Sample $`K \in [4, 8]`$ rollouts per task; score utility $`U(x) = \hat{p}(x)(1 - \hat{p}(x))\,(1 - \text{sim}(x, \mathcal{E}_{\text{archive}}))`$.
+Drop $`p = 1`$/$`p = 0`$ tasks from gradient updates; spend heavy test-time compute (beam/repair) exclusively on
+$`0 < \hat{p} < 1`$. For failures, feed the exact counterexample + execution trace back on-policy to generate a
+repaired rollout $`y_{\text{fix}}`$; if the oracle passes, train on *both* the amortized solution
+($`x \to y_{\text{fix}}`$) and the self-correction trace ($`x, y_{\text{fail}}, \text{err} \to y_{\text{fix}}`$).
 
 ### B4 — Two-Level Meta-RSI: Compute-Optimal Bandit + Bounded Harness Evolution
-A UCB/contextual-bandit controller $\pi_g$ observes state $s_g=[\text{pass@1},\text{pass@k gap},\text{frontier density},\text{adapter count},\text{anchor drift}]$
+A UCB/contextual-bandit controller $`\pi_g`$ observes state $`s_g = [\text{pass@1},\ \text{pass@}k\text{ gap},\ \text{frontier density},\ \text{adapter count},\ \text{anchor drift}]`$
 and selects the next operator (`OP_FRONTIER_DISCOVERY`, `OP_SEARCH_AND_REPAIR`, `OP_ORTHO_TRAIN`,
-`OP_CONTEXT_EVOLVE`, `OP_CONSOLIDATE_OR_STOP`), updated by verified $\Delta R_{\text{promo}}/\text{GPU-min}$.
+`OP_CONTEXT_EVOLVE`, `OP_CONSOLIDATE_OR_STOP`), updated by verified $`\Delta R_{\text{promo}} / \text{GPU-min}`$.
 Level 2 proposes mutations to prompt templates / search parameters / mutation rules (versioned JSON/AST configs —
 *never* the evaluator or gate), promoted only if they beat the parent harness at matched tokens.
 
@@ -132,15 +132,16 @@ Level 2 proposes mutations to prompt templates / search parameters / mutation ru
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
-Per generation $g$, five objects are tracked separately: weights/adapters $\theta_g$, context/harness $H_g$,
-learning experiences $\mathcal{E}_g$ (with provenance), improvement policy $\pi_g$, and the independent
-evaluator $V_{\text{sealed}}$. The model may propose edits to the first four; it can never read, edit, or
+Per generation $`g`$, five objects are tracked separately: weights/adapters $`\theta_g`$, context/harness $`H_g`$,
+learning experiences $`\mathcal{E}_g`$ (with provenance), improvement policy $`\pi_g`$, and the independent
+evaluator $`V_{\text{sealed}}`$. The model may propose edits to the first four; it can never read, edit, or
 override the fifth. Full detail: [`docs/architecture.md`](docs/architecture.md).
 
 **Objective.** Maximize verified generalization gain per unit compute, subject to non-regression:
 
-$$\max_{\pi_g,\,a_g,\,\Delta}\ \frac{R(\theta_g+\Delta\theta_g;\,D_{\text{promo}})-R(\theta_g;\,D_{\text{promo}})}{C_g}
-\quad\text{s.t.}\quad R_j(\text{cand};D_{\text{anchor}})\ge R_j(\text{parent};D_{\text{anchor}})-\epsilon_j\ \forall j$$
+$$
+\max_{\pi_g,\, a_g,\, \Delta}\ \frac{R(\theta_g + \Delta\theta_g;\, D_{\text{promo}}) - R(\theta_g;\, D_{\text{promo}})}{C_g} \quad \text{s.t.} \quad R_j(\text{cand};\, D_{\text{anchor}}) \ge R_j(\text{parent};\, D_{\text{anchor}}) - \epsilon_j\ \forall j
+$$
 
 with a diversity floor and a synthetic-data cap (≥30% external + replay anchor in every update).
 Maths: [`docs/mathematics.md`](docs/mathematics.md). Propositions & proof sketches: [`docs/proofs.md`](docs/proofs.md).
