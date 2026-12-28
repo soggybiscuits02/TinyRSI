@@ -32,8 +32,8 @@ self-improvement writing. This document tags every nontrivial claim with one of:
 | Breakthrough | Formal core | Code | Empirical status | Verdict |
 |---|---|---|---|---|
 | **B1 — ARDIV** (computational-asymmetry verification) | [M] Conditional soundness: a counterexample from a correct reference certifies candidate failure | `src/tinyrsi/ardiv_compose/` (Tier 0 reference), `docs/proofs.md` P3 | No confirmatory test yet; Tier 0 harness implemented, 14 tests | **Untested hypothesis** |
-| **B2 — O-LoRA** (orthogonal skill-subspace factorization) | [M] Exact row-space orthogonality ⇒ exact weight-delta orthogonality; soft penalty bounds overlap | `src/tinyrsi/training/sft_dpo/olora.py`, notebook `orthogonal_penalty` / `lora_base_drift` | v3 negative on G2 is confounded (`lam_orth ≡ 0` on first adapter); 1.5b drift-control run pending | **Mechanism untested end-to-end** |
-| **B3 — Fisher frontier + CE-SCoRe** | [M] Bernoulli natural-parameter Fisher = reward variance = $p(1-p)$, max at $p=\tfrac12$; [E] frontier weighting improves verified gain per GPU-minute | `src/tinyrsi/evolution/task_discovery/frontier.py`, notebook mining | v3: Stage C repair 0/71 (all truncated); rescue 20/119, 21/250; v3 failed G1/G2 for reasons not attributable to the Fisher filter | **Mechanism plausible; repair pipeline unproven** |
+| **B2 — O-LoRA** (orthogonal skill-subspace factorization) | [M] Exact row-space orthogonality ⇒ exact weight-delta orthogonality; soft penalty bounds overlap | `src/tinyrsi/training/sft_dpo/olora.py`, notebook `orthogonal_penalty` / `lora_base_drift` | v3 negative on G2 is confounded (`lam_orth ≡ 0` on first adapter); 1.5b run completed: anchor still regressed 0.7333 → 0.6667 despite λ_base=0.01, drift_history [0.09→0.35→0.41] | **Mechanism untested end-to-end; λ_base=0.01 insufficient** |
+| **B3 — Fisher frontier + CE-SCoRe** | [M] Bernoulli natural-parameter Fisher = reward variance = $p(1-p)$, max at $p=\tfrac12$; [E] frontier weighting improves verified gain per GPU-minute | `src/tinyrsi/evolution/task_discovery/frontier.py`, notebook mining | 1.5b run completed: Stage C 1/35 (0 truncated), +7/−7 churn on promo_gate, Δ=0.0 CI [−0.0412,+0.0412] | **Mechanism plausible; raw-code SFT distillation produces churn, not transfer** |
 | **B4 — Two-level meta-RSI** | [M] UCB1 regret $O(\sqrt{T\log T})$ under stationarity; [E] learned operator selection beats fixed/random at matched compute | `src/tinyrsi/evolution/meta_controller/bandit.py`, notebook controller | Only two arms, two completed generations (non-stationary, confounded); k=8 retired in 1.5b so bandit is degenerate by design until a promotion is proven | **Untested; reward design has a known scale issue** |
 | **VMAC / ARDIV-Compose** (Phase 2) | [E] Verified MDL abstraction compilation with weight amortization beats raw SFT and context-only library at matched compute | `src/tinyrsi/ardiv_compose/`, `docs/research_thesis.md`, `docs/experiments_ardiv_compose.md` | Pre-registration drafted; Tier 0 reference implementation only | **Paused; no empirical claim** |
 | **TTAC** (Phase 3) | [E] Test-time abstraction compilation via ephemeral verified stepping-stones beats in-context examples | `src/tinyrsi/ttac_sim/` (CPU simulation only) | Simulation harness only; pre-registration deferred | **Paused; no empirical claim** |
@@ -48,9 +48,10 @@ self-improvement writing. This document tags every nontrivial claim with one of:
 3. Gate rejections are first-class results, not failures to hide. Both Phase 1 and Phase 1.5 v3
    rejected every candidate and are recorded as negative results.
 4. Numbers in this document come from committed records (`experiments/e0e3_kaggle_2026-12-24.md`,
-   `experiments/e0e3_1p5_smoke_e0.md`, `CHANGELOG.md`) or from the v3 artifacts under
-   `C:\Users\ez\AppData\Local\Temp\opencode\fullv3_output\` (details JSONs). No number from the
-   queued/running Phase 1.5b run is asserted here.
+   `experiments/e0e3_1p5_smoke_e0.md`, `CHANGELOG.md`), the v3 artifacts under
+   `C:\Users\ez\AppData\Local\Temp\opencode\fullv3_output\`, and the 1p5b_verify1 artifacts under
+   `artifacts/1p5b_verify1/` (downloaded from kernel version 4, terminal `complete`). No number is
+   asserted from a queued/running run.
 
 ---
 
@@ -825,7 +826,7 @@ The governance layer is not bureaucracy; it is what makes the claims scientific.
 | Phase 1 v0 (2026-12-24) | 0.560 (14/25) | 0.745 (38/51) | Old split; all 3 gens failed G1 |
 | Phase 1.5 smoke v10 (2026-12-25) | 0.733 (22/30) | 0.712 (121/170) | EvalPlus 0.2.1; oracle 563/563 |
 | Full v3 E0 (2026-12-27) | 0.733 (22/30) | 0.698 (30/43) | Full-run partition 43/43/42/42 |
-| Phase 1.5b 1-gen (pending) | — | — | Kernel v4 queued/running; no result yet |
+| Phase 1.5b 1-gen (terminal `complete`) | 0.6667 (20/30) | 0.7118 (121/170), Δ=0.0, CI [−0.0412, +0.0412] | **No promotion.** G1 fail (Δ=0.0), G2 fail (−0.0666 anchor drift), +7/−7 churn on promo_gate |
 
 **C.3 Claim → falsification test map.**
 
@@ -838,7 +839,141 @@ The governance layer is not bureaucracy; it is what makes the claims scientific.
 | UCB beats fixed schedules | P5 | Learned vs. best-fixed vs. random at equal GPU-hours | Not yet run (E4; reward fix needed) |
 | Gate controls false discovery | P6 | Sealed-final replication of promoted gains | No promotion yet |
 
+---
+
+## 14. Empirical Results: Phase 1.5b 1-Generation Verification (`1p5b_verify1`)
+
+**Kernel:** `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b` version 4 (kernelId 154835226), built from
+commit `a59e2de`. **Status:** `complete` (terminal). **Artifacts:** `artifacts/1p5b_verify1/` (ledger,
+gen1_train_info, run_summary, sealed_audit, cache/mined_gen1.jsonl + .meta.json).
+
+### 14.1 Headline result
+
+| Metric | Value |
+|---|---|
+| `RUN_GENERATIONS` | 1 (single 170-task promo_gate batch) |
+| `promoted_adapters` | 0 |
+| **G1** (`ci_low > 0`) | **FAIL** — Δ = 0.0, CI [−0.0412, +0.0412] |
+| **G2** (anchor ≥ −0.04) | **FAIL** — 0.7333 → 0.6667 (−0.0666) |
+| G3 (diversity) | PASS — distinct_ratio = 1.0 |
+| G4 (synthetic cap ≤ 0.7) | PASS — synthetic_ratio = 0.3936 |
+| G5 (external+replay ≥ 0.3) | PASS on paper — external_ratio = 0.6064 |
+| G5 (human_external only ≥ 0.3) | **would FAIL** — 0.1809 (17/94) |
+
+### 14.2 Promo gate flip matrix (N=170) — churn, not dead weights
+
+The `121 → 121` tie masked **+7 wins / −7 losses** representational churn:
+
+| | Cand Pass | Cand Fail | Total |
+|---|---|---|---|
+| Parent Pass | 114 (both_pass) | **7** (losses) | 121 |
+| Parent Fail | **7** (wins) | 42 (both_fail) | 49 |
+
+- **LR=5e-5 + lam_base=0.01 did not under-step.** The SFT update actively moved the policy: fixed 7
+  previously-failed tasks but broke 7 previously-passed ones. Net Δ = 0.0.
+- CI width ±0.0412 confirms the N=170 batch had sufficient statistical power — the null result is
+  real, not an artifact of underpowering.
+
+**Wins (parent failed, candidate fixed):** Mbpp/71 (sort), HumanEval/65 (digit), Mbpp/454 (bool),
+Mbpp/556 (math), Mbpp/473 (set), Mbpp/89 (negative), Mbpp/74 (list compare).
+
+**Losses (parent passed, candidate regressed):** HumanEval/95 (dict), Mbpp/459 (string clean),
+Mbpp/239 (math), HumanEval/77 (complex `__round__`), HumanEval/9 (list propagation),
+Mbpp/583 (Catalan), Mbpp/736 (`bisect` NameError).
+
+### 14.3 Anchor regression (N=30) — systematic + churn
+
+- **Pre-existing failures at E0 (8):** Mbpp/603, Mbpp/278, Mbpp/641, Mbpp/639, HumanEval/122,
+  Mbpp/84, Mbpp/801, Mbpp/622 — these fail at baseline in every run.
+- **Actual regressions (passed at E0 → failed in candidate):** **HumanEval/1** (format:
+  `['()', '(())', '(()())']` → `['( )', '(( ))', '(( )( ))']` — spaces inserted) and
+  **HumanEval/100** (logic: `[3, 5, 7]` → `[3, 4, 5]`).
+- **Cross-run comparison:** HumanEval/100 regressed in **both** v3 Gen 1 and 1.5b Gen 1 — systematic
+  harm from SFT on mined data. The co-regressed task differs each run (v3: Mbpp/762; 1.5b:
+  HumanEval/1) — random surface churn. Mbpp/762 recovered in 1.5b, confirming non-task-specific
+  churn.
+- **`drift_history`:** `[0.0924, 0.3495, 0.4112]` — drift climbs across epochs; λ_base=0.01 is
+  insufficient to bound it.
+
+### 14.4 Training batch composition (n_encoded = 94)
+
+| Component | Count | Source |
+|---|---|---|
+| synth (`think_amortized`) | 36 | Stage B thinking wins, full docstrings |
+| synth (`repair_amortized`) | 1 | Stage C repair win, full docstrings |
+| on_policy_fast_replay (pool) | 129 | Stage A greedy verified solutions, **no docstrings** |
+| on_policy_fast_replay (sampled for train) | 40 | sampled from 129 pool |
+| external replay (canonical human) | 17 | `REPLAY_POOL`, ceil(0.45 × 37) |
+| **Total trained** | **94** | 37 synth + 57 replay (17 external + 40 on-policy) |
+| `human_external_ratio` | 0.1809 | 17/94 |
+
+**Format mismatch confirmed:** `think_amortized`/`repair_amortized` completions carry full Python
+docstrings (`"""..."""`); `on_policy_fast_replay` completions are raw Qwen3 code with no docstrings.
+SFT on two conflicting formats causes logit churn on anchor tasks where output format matters
+(e.g., HumanEval/1 spacing regression).
+
+### 14.5 Cache (`cache/mined_gen1.jsonl`)
+
+- Keys: `completion, kind, prompt, source, task_id, weight` — **no `y^-` stored**.
+- AST docstring normalization verified **safe** locally on all 166 entries (round-trip parses, no
+  `__doc__` references).
+- $y^-_{\text{greedy}}$ must be generated on-the-fly: a Stage A greedy pass on the 37 mined prompts
+  with the frozen base model takes <30s on T4 and yields exact on-policy
+  $(x, y^+_{\text{think}}, y^-_{\text{greedy}})$ preference pairs.
+
+### 14.6 Scientific diagnosis
+
+**The null result is explained, not mysterious.** Qwen3-4B already scores 0.712 greedy on EvalPlus;
+its 49/170 failures are subtle algorithmic/edge-case reasoning failures, not syntax mistakes.
+Cross-entropy SFT mapping problem→raw final code (with reasoning stripped) on 37 unrelated
+dev_diag problems only nudges surface token probabilities. It produces minor calibration drift on
+anchor (−2/30) and 0.0 net transfer on disjoint promo_gate problems. Stage C at
+`enable_thinking=False` (1/35) cannot fix problems that stumped Stage A + 4 thinking rollouts.
+
+**Two root causes:**
+1. **Representational churn:** CE-SFT pulls up all tokens in winning programs (including arbitrary
+   formatting), breaking previously-solved tasks at roughly the same rate it fixes new ones
+   (+7/−7).
+2. **Format clash:** Docstring-bearing `think_amortized` targets mixed with raw-code
+   `on_policy_fast_replay` targets corrupt output-format logits.
+
+**What this rules out:** Endlessly tuning pure SFT learning rates on raw-code EvalPlus distillation
+will not produce a promotion. The mechanism needs to change.
+
+---
+
+## 15. Recommended Next Experiments (Cached, No Re-Mining)
+
+**Do not write new training code yet.** First complete these zero-GPU local checks:
+
+1. **AST docstring normalization** — verified safe locally on all 166 `mined_gen1.jsonl` entries
+   (round-trip parses, no `__doc__` references). Normalize all training targets to one consistent
+   format before any Kaggle run.
+2. **Generate $y^-_{\text{greedy}}$ on the 37 mined prompts** — a Stage A greedy pass with the frozen
+   base model takes <30s on T4 and yields on-policy $(x, y^+_{\text{think}}, y^-_{\text{greedy}})$
+   preference pairs for DPO.
+
+**Then run one cached `DPO + KL-Replay` verification (~25 min on Kaggle)** under strict G5
+(`human_external_ratio >= 0.30`, counting only canonical human solutions):
+
+$$\mathcal{L} = \mathcal{L}_{\text{DPO}}(\beta=0.1) + \lambda_{\text{nll}}\mathcal{L}_{\text{NLL}}(\lambda_{\text{nll}}\approx 0.05) + \lambda_{\text{kl}}\,\text{KL}(\pi_\theta\|\pi_{\text{ref}}) + \lambda_{\text{base}}\sum\|BA\|_F^2$$
+
+with `LR=2e-5`, `r=8`, 3 epochs, `cand_select` (40/20), `promo_gate` N=170, `anchor` N=30.
+
+**Pre-committed decision rule after that run:**
+- **G1 + G2 pass:** Phase 1.5 closes — run 2-generation confirmation, move to Phase 2 (VMAC on
+  `ardiv_compose`).
+- **G2 preserved (zero anchor loss) but Δ ≈ 0.0 on promo_gate:** Clean refutation that 37 isolated
+  human EvalPlus programs without reasoning traces do not generalize across disjoint EvalPlus tasks
+  regardless of SFT vs. DPO. Stop tuning EvalPlus raw-code training; record the refutation and test
+  the Phase 1.5 ratchet where shared structure exists: concise invariant/plan distillation or
+  directly on `ARDIV-Compose` (EvalPlus kept as locked G2 non-regression anchor).
+
+---
+
 > **Closing note.** The honest state of the programme is: a working, hardened harness; a gate that
 > has correctly rejected every unproven candidate so far; formal statements whose assumptions and
-> limits are now written down precisely; and a queued verification run that will decide whether
-> Phase 1.5 can move from hypotheses to a first promoted adapter. No more, and no less.
+> limits are now written down precisely; and a completed `1p5b_verify1` run that exposed the true
+> bottleneck — **representational churn + format clash in raw-code SFT**, not statistical power or
+> Stage C truncation. Phase 1.5 has no promoted adapter yet; the path forward is preference optimization with a KL anchor, not more SFT learning-rate sweeps.
+

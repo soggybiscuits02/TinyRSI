@@ -41,3 +41,6 @@ paper/*.pdf
 .vscode/
 .idea/
 *.swp
+
+# Downloaded Kaggle run artifacts (large, not for commit)
+artifacts/

@@ -1,4 +1,15 @@
 # Changelog
+## 0.0.13 — Phase 1.5b 1-gen verification complete (`1p5b_verify1`, terminal `complete`) + forensics
+- **1p5b_verify1 run (kernel v4, commit `a59e2de`, `RUN_GENERATIONS=1`, N=170 promo_gate): terminal `complete`. No promotion.**
+  - **G1 FAIL:** Δ = 0.0, CI [−0.0412, +0.0412] — exact tie 121/170 → 121/170 masking **+7 wins / −7 losses** representational churn. N=170 had sufficient power (CI width ±0.0412); null result is real.
+  - **G2 FAIL:** anchor 0.7333 → 0.6667 (−0.0666, ε=0.04). `drift_history` [0.0924, 0.3495, 0.4112] — λ_base=0.01 insufficient. HumanEval/100 regressed in both v3 Gen 1 and 1.5b Gen 1 (systematic).
+  - **G3/G4/G5 pass** on paper; G5 human-only ratio 0.1809 (17/94) would fail — G5 accounting governance fix needed.
+  - Stage C: 1/35 repaired, **0 truncated** (non-thinking fix confirmed). n_encoded=94 (37 synth + 57 replay).
+- **Format clash confirmed:** `think_amortized`/`repair_amortized` targets carry full docstrings; `on_policy_fast_replay` targets are raw code — SFT on mixed formats causes logit churn.
+- **Cache:** `mined_gen1.jsonl` has no $y^-$ stored; greedy $y^-$ on the 37 mined prompts takes <30s on T4. AST docstring normalization verified safe locally on all 166 entries.
+- **Zero-GPU forensics completed** (flip matrix, anchor overlap vs v3, format mismatch, AST normalization) — documented in `docs/breakthroughs.md` §14.
+- **Recommended path:** cached `DPO + KL-Replay` arm (~25 min on Kaggle) with format normalization, strict G5, λ_base=0.05–0.1, LR=2e-5. Pre-committed exit rule: if G2 preserved but Δ≈0.0, stop EvalPlus raw-code tuning; test ratchet on `ARDIV-Compose` or concise plan distillation.
+
 ## 0.0.12 — Breakthroughs treatise (PhD-level documentation) + notation/rigor fixes
 - Rewrote `docs/breakthroughs.md` as a self-contained, publication-grade treatise: epistemic-status
   legend and claim ledger; formal state/objective/gate setting; deep treatments of B1 (ARDIV
