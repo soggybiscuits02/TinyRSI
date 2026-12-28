@@ -100,7 +100,7 @@ except Exception as _e:
 
 # ---- Pinned v0 config (mirrors configs/base.yaml) -------------------------
 ROOT = "/kaggle/working/tinyrsi_v0"
-RUN_GENERATIONS = 3          # set to 0 for an E0-only benchmark run
+RUN_GENERATIONS = 2          # Phase 1.5b: two high-signal gens -> promo batches 85/85 (1-gen verification -> 170)
 RUN_CANONICAL_SELF_TEST = True  # smoke verifies the oracle; full runs may set False (pinned manifest hash still enforced)
 BASE_MODEL_ID = "Qwen/Qwen3-4B"
 SEED = 42
@@ -115,32 +115,36 @@ DEVICE = "cuda:0"
 
 # Generation
 MAX_NEW_TOKENS_SOLVE = 512
-MAX_NEW_TOKENS_REPAIR = 640
+MAX_NEW_TOKENS_REPAIR = 768       # Stage C: concise non-thinking repair (no 2048-token think truncation)
 BATCH_SIZE = 8
 TEMPERATURE_SOLVE = 0.7
-TEMPERATURE_REPAIR = 0.6
+TEMPERATURE_REPAIR = 0.4          # Stage C: concise non-thinking repair
 TEMPERATURE_GREEDY = 0.0
 TOP_P = 0.95
 MAX_SEQ_LEN = 1536
 
 # Splits (evalplus 0.2.1: mbppplus 399 + humanevalplus 164 = 563 disjoint tasks)
 DEV_DIAG_SIZE = 200      # mining pool (re-mined across generations)
-CAND_SELECT_SIZE = 60    # epoch/hyperparam selection gate (never touches promo_gate)
+CAND_SELECT_SIZE = 60    # 40 select + 20 retention (never touches promo_gate)
+CAND_SELECT_RETAIN_SIZE = 20  # retention slice used to score epoch checkpoints
 ANCHOR_SIZE = 30         # non-regression anchor
-PROMO_GATE_SIZE = 170    # blind promotion gate (partitioned into run_generations+1 batches)
+PROMO_GATE_SIZE = 170    # blind promotion gate (partitioned into max(1, run_generations) batches)
 SEALED_FINAL_SIZE = 103  # locked final audit (remainder: 563 - 460)
 
-# Training (O-LoRA)
+# Training (O-LoRA) — Phase 1.5b: tame drift on small (~50-70) synthetic sets
 LORA_R = 8
 LORA_ALPHA = 16
 LORA_DROPOUT = 0.05
 TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
-EPOCHS = 3               # cosine LR: 3 epochs, select best on cand_select
-LR = 1.5e-4
-LAM_ORTH = 0.05
+EPOCHS = 3               # cosine LR: 3 epochs, select best on net select-minus-retention-drop score
+LR = 5e-5
+WEIGHT_DECAY = 0.1
+LAM_ORTH = 0.05          # penalty vs prior promoted adapters (0 in gen 1 with empty archive)
+LAM_BASE = 0.01          # base-anchor L2 penalty on ||B @ A||_F^2 (bounds drift from theta_0)
 GRAD_ACCUM = 4
-REPLAY_FRACTION = 0.45
-TARGET_TRAIN_EXAMPLES = 70   # accumulate frontier+replay before training
+REPLAY_FRACTION = 0.45   # canonical human external replay per synthetic example
+ON_POLICY_REPLAY_TARGET = 40  # Stage A verified greedy solutions (own token distribution)
+TARGET_TRAIN_EXAMPLES = 70   # accumulate frontier+repaired synthetic before training
 
 # Asymmetric thinking (Phase 1.5): mining/repair uses thinking=True; eval stays greedy
 ENABLE_THINKING_MINING = True
@@ -161,9 +165,9 @@ EXTERNAL_MIN = 0.3
 DIVERSITY_FLOOR = 0.0
 BOOTSTRAP_RESAMPLES = 10000
 
-# Controller
+# Controller (Phase 1.5b: k=4 only; k=8 proved slower and worse on anchor/promo)
 UCB_C = 0.5
-ACTIONS = ["FISHER_REPAIR_OLORA", "DEEP_K8_REPAIR_OLORA"]
+ACTIONS = ["FISHER_REPAIR_OLORA"]
 REJECT_REWARD_PER_MIN = -0.005
 
 # Cand-select gate: only spend promo_gate if cand_select_best > cand_select_parent
@@ -204,9 +208,13 @@ CONFIG = {
     "target_modules": TARGET_MODULES,
     "epochs": EPOCHS,
     "lr": LR,
+    "weight_decay": WEIGHT_DECAY,
     "lam_orth": LAM_ORTH,
+    "lam_base": LAM_BASE,
     "grad_accum": GRAD_ACCUM,
     "replay_fraction": REPLAY_FRACTION,
+    "on_policy_replay_target": ON_POLICY_REPLAY_TARGET,
+    "cand_select_retain_size": CAND_SELECT_RETAIN_SIZE,
     "epsilon_anchor": EPSILON_ANCHOR,
     "synthetic_cap": SYNTHETIC_CAP,
     "external_min": EXTERNAL_MIN,
@@ -918,7 +926,9 @@ def reference_solution(task):
 
 
 def _split_manifest(splits, seed):
-    promo_n = RUN_GENERATIONS + 1
+    # E0 no longer consumes a promo batch (parent-vs-candidate gate comparison is
+    # paired on the same batch), so all promo_n batches belong to generations.
+    promo_n = max(1, RUN_GENERATIONS)
     return {
         "seed": seed,
         "dataset": "mbppplus+humanevalplus",
@@ -954,7 +964,7 @@ def build_evalplus_splits(seed=SEED):
     Sizes: dev_diag=200, cand_select=60, anchor=30, promo_gate=170,
     sealed_final=remainder. evalplus 0.2.1 ships 399 mbppplus + 164 humanevalplus
     = 563 tasks, so sealed_final = 103. promo_gate is partitioned into
-    (run_generations + 1) batches whose sizes differ by at most 1.
+    max(1, run_generations) batches whose sizes differ by at most 1.
     """
     split_path = f"{ROOT}/splits/evalplus_4tier.json"
     if os.path.exists(split_path):
@@ -1728,13 +1738,26 @@ def mine_asymmetric_frontier(models, tasks, k_rollouts=4, batch_size_think=THINK
     )
 
     failed_tasks = []
+    fast_replay_examples = []
     for t, raw in zip(tasks, fast_preds):
-        ok, _ = verify_evalplus(extract_python_code(raw), t)
+        code = extract_python_code(raw)
+        ok, _ = verify_evalplus(code, t) if code else (False, "EmptyCode")
         if not ok:
             failed_tasks.append(t)
-    fast_solved = len(tasks) - len(failed_tasks)
+        else:
+            # On-policy greedy replay: the model's own verified pass@1 solution in
+            # its exact eval-time token distribution (anchors against forgetting).
+            fast_replay_examples.append({
+                "prompt": make_solve_prompt(t),
+                "completion": f"```python\n{code}\n```",
+                "weight": 0.8,
+                "source": "on_policy_fast_replay",
+                "task_id": t["task_id"],
+            })
+    fast_solved = len(fast_replay_examples)
     print(
-        f"Stage A fast pass@1 filter: {fast_solved}/{len(tasks)} already solved; "
+        f"Stage A fast pass@1 filter: {fast_solved}/{len(tasks)} already solved "
+        f"(captured {len(fast_replay_examples)} on-policy replay examples); "
         f"mining {len(failed_tasks)} failed tasks with thinking=True on {len(models)} model replica(s)"
     )
 
@@ -1843,7 +1866,10 @@ def mine_asymmetric_frontier(models, tasks, k_rollouts=4, batch_size_think=THINK
             repair_queue.append((t, losses[0]))
 
     # Stage C: CE-SCoRe Repair -> amortize ONLY single-shot clean solutions
-    # (no REPAIR_TEMPLATE dilution; repaired_trace not used as a training target)
+    # (no REPAIR_TEMPLATE dilution; repaired_trace not used as a training target).
+    # Repair runs with enable_thinking=False: REPAIR_TEMPLATE already asks for a
+    # brief diagnosis + corrected code, and thinking=True blew the 2048-token
+    # budget on 100% of repair prompts (71/71 truncated in v3).
     stats["repair_attempts"] = len(repair_queue)
     if repair_queue and len(train_examples) < target_examples:
         rep_prompts = [
@@ -1852,11 +1878,11 @@ def mine_asymmetric_frontier(models, tasks, k_rollouts=4, batch_size_think=THINK
         ]
         rep_outs = generate_prompts_sharded(
             models, rep_prompts, batch_size=batch_size_think, max_new_tokens=MAX_NEW_TOKENS_REPAIR,
-            temperature=TEMPERATURE_REPAIR, enable_thinking=True,
+            temperature=TEMPERATURE_REPAIR, enable_thinking=False,
         )
         stats["stage_c_rollouts"] = len(repair_queue)
         for (t, _), rep_raw in zip(repair_queue, rep_outs):
-            fixed = extract_python_code(rep_raw, require_end_think=True)
+            fixed = extract_python_code(rep_raw)
             if not fixed:
                 stats["stage_c_truncated"] += 1
             if fixed:
@@ -1869,7 +1895,7 @@ def mine_asymmetric_frontier(models, tasks, k_rollouts=4, batch_size_think=THINK
                         "weight": 1.5,
                         "source": "repair_amortized",
                     })
-        print(f"  Stage C repair: {stats['repaired']}/{stats['repair_attempts']} repaired with thinking=True")
+        print(f"  Stage C repair: {stats['repaired']}/{stats['repair_attempts']} repaired (non-thinking)")
 
     # Cap at target_examples to avoid over-training on a single generation
     if len(train_examples) > target_examples:
@@ -1882,8 +1908,109 @@ def mine_asymmetric_frontier(models, tasks, k_rollouts=4, batch_size_think=THINK
         "fast_solved": fast_solved,
         "n_models": len(models),
         "gpu_mins": round(gpu_mins, 3),
+        "fast_replay_examples": fast_replay_examples,
     }
     return train_examples, stats, gpu_mins, info
+
+
+def save_mine_cache(cache_dir, gen, synth_examples, fast_replay_examples, stats, mine_mins,
+                    mining_info, k_rollouts, manifest_sha):
+    """Persist mined artifacts so O-LoRA hyperparameter sweeps can skip re-mining."""
+    os.makedirs(cache_dir, exist_ok=True)
+    rows = [{"kind": "synth", **ex} for ex in synth_examples]
+    rows += [{"kind": "on_policy_replay", **ex} for ex in fast_replay_examples]
+    path = f"{cache_dir}/mined_gen{gen}.jsonl"
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(_json_pack(row)) + "\n")
+    os.replace(tmp, path)
+    meta = {
+        "gen": gen,
+        "k_rollouts": k_rollouts,
+        "manifest_sha256": manifest_sha,
+        "stats": stats,
+        "mine_mins": round(mine_mins, 3),
+        "mining_info": mining_info,
+    }
+    meta_path = f"{cache_dir}/mined_gen{gen}.meta.json"
+    tmp_meta = meta_path + ".tmp"
+    with open(tmp_meta, "w", encoding="utf-8") as f:
+        json.dump(_json_pack(meta), f, indent=2)
+    os.replace(tmp_meta, meta_path)
+    return path
+
+
+def load_mine_cache(cache_dirs, gen, k_rollouts, manifest_sha):
+    """Load a matching mined cache (first hit); returns None on miss/mismatch."""
+    for d in cache_dirs:
+        path = f"{d}/mined_gen{gen}.jsonl"
+        meta_path = f"{d}/mined_gen{gen}.meta.json"
+        if not (os.path.exists(path) and os.path.exists(meta_path)):
+            continue
+        with open(meta_path, encoding="utf-8") as f:
+            meta = json.load(f, object_hook=json_object_hook)
+        if meta.get("k_rollouts") != k_rollouts or meta.get("manifest_sha256") != manifest_sha:
+            continue
+        synth, replay = [], []
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line, object_hook=json_object_hook)
+                kind = row.pop("kind", None)
+                if kind == "synth":
+                    synth.append(row)
+                elif kind == "on_policy_replay":
+                    replay.append(row)
+        return {
+            "synth_examples": synth,
+            "fast_replay_examples": replay,
+            "stats": meta["stats"],
+            "mine_mins": 0.0,  # no GPU mining spent in this session
+            "mining_info": meta.get("mining_info", {}),
+            "source_path": path,
+        }
+    return None
+
+
+def assemble_training_batch(synth_examples, external_pool, on_policy_pool, gen, seed=SEED,
+                            replay_fraction=REPLAY_FRACTION, on_policy_target=ON_POLICY_REPLAY_TARGET):
+    """Mix verified synthetic + canonical external replay + on-policy greedy replay.
+
+    G4: synthetic ratio <= SYNTHETIC_CAP. G5: external+replay ratio >= EXTERNAL_MIN
+    (here reported both as all replay and as human-canonical-only share).
+    """
+    n_synth = len(synth_examples)
+    n_external = min(len(external_pool), max(3, math.ceil(n_synth * replay_fraction)))
+    external_replay = random.Random(seed + gen).sample(external_pool, n_external)
+    n_on_policy = min(len(on_policy_pool), on_policy_target)
+    on_policy_replay = (
+        random.Random(seed + gen + 1000).sample(on_policy_pool, n_on_policy) if n_on_policy else []
+    )
+    replay_examples = external_replay + on_policy_replay
+    n_replay = len(replay_examples)
+    total = max(n_synth + n_replay, 1)
+    synthetic_ratio = n_synth / total
+    external_ratio = n_replay / total
+    human_external_ratio = len(external_replay) / total
+    distinct_ratio = len({ex["completion"] for ex in synth_examples}) / max(n_synth, 1)
+    if synthetic_ratio > SYNTHETIC_CAP or external_ratio < EXTERNAL_MIN:
+        raise RuntimeError(
+            f"Data mix violates G4/G5: synth={synthetic_ratio:.3f}, external={external_ratio:.3f}"
+        )
+    mix = {
+        "n_synth": n_synth,
+        "n_replay": n_replay,
+        "n_external_replay": len(external_replay),
+        "n_on_policy_replay": len(on_policy_replay),
+        "synthetic_ratio": synthetic_ratio,
+        "external_ratio": external_ratio,
+        "human_external_ratio": human_external_ratio,
+        "distinct_ratio": distinct_ratio,
+    }
+    return synth_examples + replay_examples, mix
 
 
 def collect_prior_lora_A(archive_dirs):
@@ -1907,15 +2034,61 @@ def _cosine_lr_schedule(base_lr, step, total_steps, warmup_steps):
     return base_lr * 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
-def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epochs=EPOCHS, lr=LR, lam_orth=LAM_ORTH, seed=SEED, cand_select_tasks=None, parent_cand_select_pass1=None):
+def _epoch_selection_score(select_pass1, retention_pass1=None, parent_retention_pass1=None):
+    """Net epoch score: select pass@1 minus any retention drop vs the parent."""
+    score = float(select_pass1)
+    if retention_pass1 is not None and parent_retention_pass1 is not None:
+        score -= max(0.0, float(parent_retention_pass1) - float(retention_pass1))
+    return score
+
+
+def lora_base_drift(peft_model):
+    """Sum of ||B @ A||_F^2 over LoRA modules: squared distance of Delta W from 0.
+
+    Uses ||B @ A||_F^2 = tr((B^T B)(A A^T)) so the penalty and its gradient cost
+    O(r^2 (d_in + d_out)) and never materialize the (d_out, d_in) delta W.
+    Materializing B @ A for Qwen3-4B would allocate ~14 GB fp32 per forward.
+    """
+    a_params, b_params = {}, {}
+    for name, param in peft_model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if "lora_A" in name:
+            a_params[name.replace("lora_A", "lora_anchor")] = param
+        elif "lora_B" in name:
+            b_params[name.replace("lora_B", "lora_anchor")] = param
+    total = None
+    for key, a in a_params.items():
+        b = b_params.get(key)
+        if b is None:
+            continue
+        af, bf = a.float(), b.float()
+        gram_b = torch.matmul(bf.transpose(0, 1), bf)  # (r, r) = B^T B
+        gram_a = torch.matmul(af, af.transpose(0, 1))  # (r, r) = A A^T
+        term = torch.sum(gram_b * gram_a)  # tr((B^T B)(A A^T)) == ||B A||_F^2
+        total = term if total is None else total + term
+    if total is None:
+        return torch.tensor(0.0, device=DEVICE)
+    return total
+
+
+def train_orthogonal_lora(
+    base_model, train_examples, archive_dirs, out_dir, epochs=EPOCHS, lr=LR,
+    lam_orth=LAM_ORTH, lam_base=LAM_BASE, weight_decay=WEIGHT_DECAY, seed=SEED,
+    cand_select_tasks=None, retention_tasks=None, parent_cand_select_pass1=None,
+    parent_select_pass1=None, parent_retention_pass1=None,
+):
     """Train a fresh O-LoRA adapter on top of a fresh frozen 4-bit base.
 
     Trains for `epochs` with linear warmup (10%) + cosine decay LR over the
     global optimizer-step count, saving an adapter snapshot after each epoch.
-    If cand_select_tasks is provided, each epoch is scored on cand_select; the
-    best epoch's adapter files are exported at out_dir root. beat_parent_cand_select
-    is True iff the best epoch strictly beats parent_cand_select_pass1 (or no
-    parent baseline was supplied).
+    Each epoch is scored on `cand_select_tasks` (select) and, when provided,
+    `retention_tasks` (retention); the selection score subtracts any retention
+    drop vs the parent. Only `lam_base * ||B @ A||_F^2` + weight decay bound
+    drift from theta_0 when archive_dirs is empty (lam_orth only acts against
+    prior promoted adapters). The best epoch's files are exported at out_dir
+    root. beat_parent_cand_select is True iff the best epoch strictly beats
+    parent_cand_select_pass1 on the full cand_select set (or no parent supplied).
     """
     t0 = time.time()
     base_model.config.use_cache = False
@@ -1976,10 +2149,15 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
     global_step = 0
 
     best_epoch_dir = None
+    best_epoch_score = -1e9
     best_epoch_pass1 = -1.0
+    best_select_pass1 = None
+    best_retention_pass1 = None
     selected_epoch = None
     epoch_scores = []
     history = []
+    task_history = []
+    drift_history = []
     train_peak_alloc_mb = 0.0
     train_peak_reserved_mb = 0.0
 
@@ -1993,9 +2171,11 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
         peft_model.train()
         rng.shuffle(encoded)
         total_loss = 0.0
+        total_task_loss = 0.0
+        total_drift = 0.0
         steps = 0
         cur_lr = lr
-        optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
+        optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=weight_decay)
         optimizer.zero_grad(set_to_none=True)
         for step, (ids, labels, w) in enumerate(encoded):
             ids = ids.unsqueeze(0).to(DEVICE)
@@ -2014,13 +2194,18 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
                                 if A_prev.shape[1] == param.shape[1]:
                                     prod = torch.matmul(A_prev, param.float().t())
                                     orth_loss = orth_loss + torch.sum(prod ** 2)
+            # Base-anchor drift penalty: active even with an empty archive (gen 1),
+            # unlike lam_orth which only penalizes overlap with prior adapters.
+            base_drift = lora_base_drift(peft_model) if lam_base > 0 else torch.tensor(0.0, device=DEVICE)
             cur_lr = _cosine_lr_schedule(lr, global_step, total_steps, warmup_steps)
             for pg in optimizer.param_groups:
                 pg["lr"] = cur_lr
-            raw_loss = task_loss + lam_orth * orth_loss
+            raw_loss = task_loss + lam_orth * orth_loss + lam_base * base_drift
             loss = raw_loss / GRAD_ACCUM
             loss.backward()
             total_loss += float(raw_loss.detach().item())
+            total_task_loss += float(task_loss.detach().item())
+            total_drift += float(base_drift.detach().item())
             steps += 1
             if (step + 1) % GRAD_ACCUM == 0 or (step + 1) == len(encoded):
                 torch.nn.utils.clip_grad_norm_(trainable, 1.0)
@@ -2028,18 +2213,23 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
             # Drop references to the previous graph/logits before the next forward.
-            del out, task_loss, orth_loss, raw_loss, loss
+            del out, task_loss, orth_loss, base_drift, raw_loss, loss
         # Optimizer is recreated per epoch; release its state before loading a
         # separate base model for cand_select evaluation.
         optimizer.zero_grad(set_to_none=True)
         del optimizer
         avg_loss = total_loss / max(steps, 1)
+        avg_task_loss = total_task_loss / max(steps, 1)
+        avg_drift = total_drift / max(steps, 1)
         history.append(round(avg_loss, 4))
+        task_history.append(round(avg_task_loss, 4))
+        drift_history.append(round(avg_drift, 4))
         peak_alloc_mb, peak_reserved_mb = cuda_peak_mem_mb(0)
         train_peak_alloc_mb = max(train_peak_alloc_mb, peak_alloc_mb)
         train_peak_reserved_mb = max(train_peak_reserved_mb, peak_reserved_mb)
         print(
-            f"  Epoch {ep + 1}/{epochs} | avg_loss={avg_loss:.4f} | last_lr={cur_lr:.2e} "
+            f"  Epoch {ep + 1}/{epochs} | avg_loss={avg_loss:.4f} | task_loss={avg_task_loss:.4f} "
+            f"| drift={avg_drift:.4f} | last_lr={cur_lr:.2e} "
             f"| CUDA MB={cuda_mem_mb(0)} | train peak MB=({peak_alloc_mb}, {peak_reserved_mb})"
         )
 
@@ -2047,14 +2237,40 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
         peft_model.save_pretrained(ep_dir)
         print(f"  Saved epoch {ep + 1} snapshot -> {ep_dir}")
 
-        # Evaluate on cand_select if gating enabled
+        # Evaluate on cand_select (select + retention slices) if gating enabled
         if cand_select_tasks is not None:
-            ep_eval = eval_with_adapter(ep_dir, {f"epoch{ep + 1}_cand_select": (cand_select_tasks, MAX_NEW_TOKENS_SOLVE)}, enable_thinking=False)
-            ep_pass1 = ep_eval[f"epoch{ep + 1}_cand_select"]["pass@1"]
-            epoch_scores.append({"epoch": ep + 1, "pass@1": round(ep_pass1, 4), "dir": ep_dir})
-            print(f"  Epoch {ep + 1} cand_select pass@1: {ep_pass1:.3f}")
-            if ep_pass1 > best_epoch_pass1:
+            jobs = {f"epoch{ep + 1}_cand_select": (cand_select_tasks, MAX_NEW_TOKENS_SOLVE)}
+            if retention_tasks is not None:
+                jobs[f"epoch{ep + 1}_retention"] = (retention_tasks, MAX_NEW_TOKENS_SOLVE)
+            ep_eval = eval_with_adapter(ep_dir, jobs, enable_thinking=False)
+            sel_res = ep_eval[f"epoch{ep + 1}_cand_select"]
+            ep_select_pass1 = sel_res["pass@1"]
+            ep_retention_pass1 = None
+            if retention_tasks is not None:
+                ret_res = ep_eval[f"epoch{ep + 1}_retention"]
+                ep_retention_pass1 = ret_res["pass@1"]
+                ep_pass1 = (sel_res["passed"] + ret_res["passed"]) / max(len(cand_select_tasks) + len(retention_tasks), 1)
+            else:
+                ep_pass1 = ep_select_pass1
+            ep_score = _epoch_selection_score(ep_select_pass1, ep_retention_pass1, parent_retention_pass1)
+            epoch_scores.append({
+                "epoch": ep + 1,
+                "pass@1": round(ep_pass1, 4),
+                "select_pass@1": round(ep_select_pass1, 4),
+                "retention_pass@1": round(ep_retention_pass1, 4) if ep_retention_pass1 is not None else None,
+                "selection_score": round(ep_score, 4),
+                "dir": ep_dir,
+            })
+            print(
+                f"  Epoch {ep + 1} cand_select pass@1: {ep_pass1:.3f} "
+                f"(select={ep_select_pass1:.3f}, retention={ep_retention_pass1 if ep_retention_pass1 is None else round(ep_retention_pass1, 3)}, "
+                f"score={ep_score:.3f})"
+            )
+            if ep_score > best_epoch_score:
+                best_epoch_score = ep_score
                 best_epoch_pass1 = ep_pass1
+                best_select_pass1 = ep_select_pass1
+                best_retention_pass1 = ep_retention_pass1
                 best_epoch_dir = ep_dir
                 selected_epoch = ep + 1
 
@@ -2079,14 +2295,25 @@ def train_orthogonal_lora(base_model, train_examples, archive_dirs, out_dir, epo
     info = {
         "gpu_mins": round(gpu_mins, 3),
         "loss_history": history,
+        "task_loss_history": task_history,
+        "drift_history": drift_history,
         "n_encoded": len(encoded),
+        "lr": lr,
+        "weight_decay": weight_decay,
+        "lam_base": lam_base,
+        "lam_orth": lam_orth,
         "peak_cuda_allocated_mb": round(train_peak_alloc_mb, 1) if train_peak_alloc_mb > 0 else None,
         "peak_cuda_reserved_mb": round(train_peak_reserved_mb, 1) if train_peak_reserved_mb > 0 else None,
         "out_dir": out_dir,
         "selected_epoch": selected_epoch,
         "best_epoch_dir": best_epoch_dir,
+        "selected_epoch_score": round(best_epoch_score, 4),
         "best_cand_select_pass1": round(best_epoch_pass1, 4) if best_epoch_dir is not None else None,
+        "best_select_pass1": round(best_select_pass1, 4) if best_select_pass1 is not None else None,
+        "best_retention_pass1": round(best_retention_pass1, 4) if best_retention_pass1 is not None else None,
         "parent_cand_select_pass1": round(parent_cand_select_pass1, 4) if parent_cand_select_pass1 is not None else None,
+        "parent_select_pass1": round(parent_select_pass1, 4) if parent_select_pass1 is not None else None,
+        "parent_retention_pass1": round(parent_retention_pass1, 4) if parent_retention_pass1 is not None else None,
         "beat_parent_cand_select": beat_parent,
         "epoch_scores": epoch_scores,
     }
@@ -2137,29 +2364,28 @@ print("Operator definitions ready.")
 
 # %% Cell 6: E0 — Frozen Qwen3-4B Baseline Benchmark
 print("=== E0: Evaluating frozen base model (greedy pass@1) ===")
+# E0 evaluates anchor + cand_select only. It does NOT consume a promo_gate batch:
+# promo_gate is reserved for fresh per-candidate paired gate queries (batches are
+# sized from max(1, RUN_GENERATIONS), so every batch belongs to a generation).
 e0_anchor = eval_split(base_model, SPLITS["anchor"], split_name="e0_anchor")
-e0_promo_slice = promo_batch_range(0)
-e0_promo_tasks = SPLITS["promo_gate"][e0_promo_slice[0]:e0_promo_slice[1]]
-e0_promo = eval_split(base_model, e0_promo_tasks, split_name="e0_promo_batch0")
+e0_cand_select = eval_split(base_model, SPLITS["cand_select"], split_name="e0_cand_select")
 
 E0 = {
     "model": BASE_MODEL_ID,
     "kind": "E0_frozen_baseline",
     "split_manifest_sha256": MANIFEST["manifest_sha256"],
-    "promo_batch_index": 0,
-    "promo_batch_size": len(e0_promo_tasks),
     "anchor": {k: v for k, v in e0_anchor.items() if k != "details"},
-    "promo": {k: v for k, v in e0_promo.items() if k != "details"},
+    "cand_select": {k: v for k, v in e0_cand_select.items() if k != "details"},
     "gpu": torch.cuda.get_device_name(0),
     "torch": torch.__version__,
     "transformers": transformers.__version__,
 }
 save_json_atomic(f"{ROOT}/logs/e0_results.json", E0)
 save_json_atomic(f"{ROOT}/results/e0_anchor_details.json", e0_anchor)
-save_json_atomic(f"{ROOT}/results/e0_promo_details.json", e0_promo)
+save_json_atomic(f"{ROOT}/results/e0_cand_select_details.json", e0_cand_select)
 print(
     f"E0 SUMMARY | Anchor pass@1: {e0_anchor['pass@1']:.3f} ({e0_anchor['passed']}/{e0_anchor['n']}) "
-    f"| Promo batch0 pass@1: {e0_promo['pass@1']:.3f} ({e0_promo['passed']}/{e0_promo['n']})"
+    f"| Cand-select pass@1: {e0_cand_select['pass@1']:.3f} ({e0_cand_select['passed']}/{e0_cand_select['n']})"
 )
 print("Saved E0 results to", f"{ROOT}/logs/e0_results.json")
 
@@ -2191,6 +2417,11 @@ else:
         for t in SPLITS["dev_diag"]
     ]
     random.Random(SEED).shuffle(REPLAY_POOL)
+    # Mined-artifact cache: persist Stage A/B/C outputs so O-LoRA hyperparameter
+    # sweeps (lr, lam_base, replay, r) can skip the multi-hour mining phase.
+    CACHE_DIRS = [f"{ROOT}/cache", "/kaggle/input/tinyrsi-mine-cache"]
+    os.makedirs(CACHE_DIRS[0], exist_ok=True)
+    MINED_CACHE_REUSE = os.environ.get("TINYRSI_REUSE_MINE_CACHE", "1") != "0"
 
     for gen in range(1, RUN_GENERATIONS + 1):
         print(f"\n==================== GENERATION {gen} ====================")
@@ -2203,22 +2434,48 @@ else:
         # Load one replica per visible GPU (T4 x2) and shard Stage A/B/C prompts.
         dev_batch = SPLITS["dev_diag"]
         parent_dir = archive_dirs[-1] if archive_dirs else None
-        mining_models = []
-        try:
-            for _dev_idx in range(torch.cuda.device_count()):
-                mining_models.append(load_adapter_model(_dev_idx, parent_dir))
-            print(f"Mining replicas: {len(mining_models)} GPU(s) | parent_adapter={parent_dir}")
-            synth_examples, stats, mine_mins, mining_info = mine_asymmetric_frontier(
-                mining_models, dev_batch, k_rollouts=k_roll
+        cached_mine = None
+        if MINED_CACHE_REUSE:
+            cached_mine = load_mine_cache(CACHE_DIRS, gen, k_roll, MANIFEST["manifest_sha256"])
+        mine_cache_source = None
+        if cached_mine is not None:
+            synth_examples = cached_mine["synth_examples"]
+            fast_replay_all = cached_mine["fast_replay_examples"]
+            stats = cached_mine["stats"]
+            mine_mins = cached_mine["mine_mins"]
+            mining_info = cached_mine["mining_info"]
+            mine_cache_source = cached_mine["source_path"]
+            print(
+                f"Mine cache HIT ({mine_cache_source}): {len(synth_examples)} synth, "
+                f"{len(fast_replay_all)} on-policy replay | mine_mins=0.0"
             )
-        finally:
-            mining_models.clear()
-            del mining_models
-            clear_cuda_cache()
+        else:
+            mining_models = []
+            try:
+                for _dev_idx in range(torch.cuda.device_count()):
+                    mining_models.append(load_adapter_model(_dev_idx, parent_dir))
+                print(f"Mining replicas: {len(mining_models)} GPU(s) | parent_adapter={parent_dir}")
+                synth_examples, stats, mine_mins, mining_info = mine_asymmetric_frontier(
+                    mining_models, dev_batch, k_rollouts=k_roll
+                )
+            finally:
+                mining_models.clear()
+                del mining_models
+                clear_cuda_cache()
+            fast_replay_all = mining_info.pop("fast_replay_examples", [])
+            # Networked mining is done: persist the raw artifacts before training.
+            mine_cache_path = save_mine_cache(
+                CACHE_DIRS[0], gen, synth_examples, fast_replay_all, stats, mine_mins,
+                mining_info, k_roll, MANIFEST["manifest_sha256"],
+            )
+            print(f"Mine cache saved: {mine_cache_path}")
+        mining_info = dict(mining_info)
+        mining_info["n_fast_replay"] = len(fast_replay_all)
         print(
             "Discovery stats:", stats,
-            f"| synth examples: {len(synth_examples)} | mining: {mine_mins:.2f} min "
-            f"| replicas: {mining_info.get('n_models')}"
+            f"| synth examples: {len(synth_examples)} | on-policy replay available: {len(fast_replay_all)} "
+            f"| mining: {mine_mins:.2f} min | replicas: {mining_info.get('n_models')} "
+            f"| cache={'hit' if mine_cache_source else 'miss'}"
         )
         for ex in synth_examples:
             experiences_log.append({"gen": gen, "source": ex["source"], "prompt": ex["prompt"], "completion": ex["completion"]})
@@ -2230,42 +2487,63 @@ else:
                 "gen": gen, "action": action, "k_rollouts": k_roll, "stats": stats,
                 "n_synth": len(synth_examples), "promoted": False, "skipped": True,
                 "mine_mins": round(mine_mins, 3),
+                "mine_cache_source": mine_cache_source,
             })
             save_json_atomic(f"{ROOT}/logs/ledger.json", ledger)
             continue
 
-        # ---- Assemble verified synthetic + external/replay training batch ----
+        # ---- Assemble verified synthetic + external + on-policy replay batch ----
         # Synthetic ratio <= 0.7 and external+replay >= 0.3 (governance G4/G5).
-        n_synth = len(synth_examples)
-        n_replay = min(len(REPLAY_POOL), max(3, math.ceil(n_synth * REPLAY_FRACTION)))
-        replay_examples = random.Random(SEED + gen).sample(REPLAY_POOL, n_replay)
-        synthetic_ratio = n_synth / (n_synth + len(replay_examples))
-        external_ratio = len(replay_examples) / (n_synth + len(replay_examples))
-        distinct_ratio = len({ex["completion"] for ex in synth_examples}) / max(n_synth, 1)
-        if synthetic_ratio > SYNTHETIC_CAP or external_ratio < EXTERNAL_MIN:
-            raise RuntimeError(f"Data mix violates G4/G5: synth={synthetic_ratio:.3f}, external={external_ratio:.3f}")
-        train_set = synth_examples + replay_examples
+        train_set, mix = assemble_training_batch(
+            synth_examples, REPLAY_POOL, fast_replay_all, gen
+        )
+        n_synth = mix["n_synth"]
+        n_replay = mix["n_replay"]
+        synthetic_ratio = mix["synthetic_ratio"]
+        external_ratio = mix["external_ratio"]
+        human_external_ratio = mix["human_external_ratio"]
+        distinct_ratio = mix["distinct_ratio"]
         print(
-            f"Training batch: synth={n_synth} replay={len(replay_examples)} "
-            f"| synth_ratio={synthetic_ratio:.3f} external_ratio={external_ratio:.3f} distinct_ratio={distinct_ratio:.3f}"
+            f"Training batch: synth={n_synth} replay={n_replay} "
+            f"(external={mix['n_external_replay']} on_policy={mix['n_on_policy_replay']}) "
+            f"| synth_ratio={synthetic_ratio:.3f} external_ratio={external_ratio:.3f} "
+            f"human_external_ratio={human_external_ratio:.3f} distinct_ratio={distinct_ratio:.3f}"
         )
 
-        # ---- Cand-select gate: evaluate parent on cand_select before training ----
-        cand_select_tasks = SPLITS["cand_select"]
-        parent_cand_select_eval = eval_with_adapter(
-            parent_dir, {f"gen{gen}_parent_cand_select": (cand_select_tasks, MAX_NEW_TOKENS_SOLVE)}
-        )[f"gen{gen}_parent_cand_select"]
-        parent_cand_select_pass1 = parent_cand_select_eval["pass@1"]
-        print(f"Parent cand_select pass@1: {parent_cand_select_pass1:.3f}")
+        # ---- Cand-select gate: evaluate parent on select + retention slices ----
+        all_cand_select = SPLITS["cand_select"]
+        retain_tasks = all_cand_select[-CAND_SELECT_RETAIN_SIZE:]
+        select_tasks = all_cand_select[:-CAND_SELECT_RETAIN_SIZE]
+        parent_cs = eval_with_adapter(
+            parent_dir,
+            {
+                f"gen{gen}_parent_cand_select": (select_tasks, MAX_NEW_TOKENS_SOLVE),
+                f"gen{gen}_parent_retention": (retain_tasks, MAX_NEW_TOKENS_SOLVE),
+            },
+        )
+        parent_select_res = parent_cs[f"gen{gen}_parent_cand_select"]
+        parent_retain_res = parent_cs[f"gen{gen}_parent_retention"]
+        parent_select_pass1 = parent_select_res["pass@1"]
+        parent_retention_pass1 = parent_retain_res["pass@1"]
+        parent_cand_select_pass1 = (parent_select_res["passed"] + parent_retain_res["passed"]) / max(
+            len(select_tasks) + len(retain_tasks), 1
+        )
+        print(
+            f"Parent cand_select pass@1: {parent_cand_select_pass1:.3f} "
+            f"(select={parent_select_pass1:.3f} retain={parent_retention_pass1:.3f})"
+        )
 
         # ---- Train fresh O-LoRA candidate on a fresh frozen base ----
         cand_dir = f"{ROOT}/adapters/gen_{gen}"
         train_base = load_base_model()
         try:
             train_info = train_orthogonal_lora(
-                train_base, train_set, archive_dirs, cand_dir, epochs=EPOCHS, lr=LR, lam_orth=LAM_ORTH,
-                seed=SEED + gen, cand_select_tasks=cand_select_tasks,
+                train_base, train_set, archive_dirs, cand_dir, epochs=EPOCHS, lr=LR,
+                lam_orth=LAM_ORTH, lam_base=LAM_BASE, weight_decay=WEIGHT_DECAY,
+                seed=SEED + gen, cand_select_tasks=select_tasks, retention_tasks=retain_tasks,
                 parent_cand_select_pass1=parent_cand_select_pass1,
+                parent_select_pass1=parent_select_pass1,
+                parent_retention_pass1=parent_retention_pass1,
             )
         finally:
             del train_base
@@ -2290,17 +2568,25 @@ else:
                 "k_rollouts": k_roll,
                 "stats": stats,
                 "n_synth": n_synth,
-                "n_replay": len(replay_examples),
+                "n_replay": n_replay,
+                "n_external_replay": mix["n_external_replay"],
+                "n_on_policy_replay": mix["n_on_policy_replay"],
                 "synthetic_ratio": round(synthetic_ratio, 4),
                 "external_ratio": round(external_ratio, 4),
+                "human_external_ratio": round(human_external_ratio, 4),
                 "distinct_ratio": round(distinct_ratio, 4),
                 "mine_mins": round(mine_mins, 3),
+                "mine_cache_source": mine_cache_source,
                 "train_mins": round(train_mins, 3),
                 "gate_mins": 0.0,
                 "total_mins": round(total_mins, 3),
                 "cand_select": {
                     "parent_pass1": round(parent_cand_select_pass1, 4),
+                    "parent_select_pass1": round(parent_select_pass1, 4),
+                    "parent_retention_pass1": round(parent_retention_pass1, 4),
                     "best_pass1": round(cand_select_best_pass1, 4),
+                    "best_select_pass1": train_info.get("best_select_pass1"),
+                    "best_retention_pass1": train_info.get("best_retention_pass1"),
                     "best_epoch_dir": train_info.get("best_epoch_dir"),
                     "selected_epoch": train_info.get("selected_epoch"),
                     "epoch_scores": train_info.get("epoch_scores", []),
@@ -2310,6 +2596,8 @@ else:
                 "promo_gate_skipped": True,
                 "promoted": False,
                 "train_loss_history": train_info["loss_history"],
+                "train_task_loss_history": train_info.get("task_loss_history", []),
+                "train_drift_history": train_info.get("drift_history", []),
                 "adapter_dir": cand_dir,
                 "controller": {
                     "counts": dict(controller.counts),
@@ -2323,9 +2611,10 @@ else:
             continue
 
         # ---- Independent gate: fresh paired promo batch + anchor non-regression ----
-        gate_start, gate_end = promo_batch_range(gen)
+        # Batches are 0-indexed and all belong to generations (E0 consumes none).
+        gate_start, gate_end = promo_batch_range(gen - 1)
         gate_batch = SPLITS["promo_gate"][gate_start:gate_end]
-        assert len(gate_batch) == PROMO_BATCH_SIZES[gen], f"promo batch {gen} short: {len(gate_batch)}"
+        assert len(gate_batch) == PROMO_BATCH_SIZES[gen - 1], f"promo batch {gen} short: {len(gate_batch)}"
         gate_t0 = time.time()
         parent_eval = eval_with_adapter(
             parent_dir, {f"gen{gen}_parent_promo": (gate_batch, MAX_NEW_TOKENS_SOLVE)}
@@ -2383,16 +2672,20 @@ else:
             "k_rollouts": k_roll,
             "stats": stats,
             "n_synth": n_synth,
-            "n_replay": len(replay_examples),
+            "n_replay": n_replay,
+            "n_external_replay": mix["n_external_replay"],
+            "n_on_policy_replay": mix["n_on_policy_replay"],
             "synthetic_ratio": round(synthetic_ratio, 4),
             "external_ratio": round(external_ratio, 4),
+            "human_external_ratio": round(human_external_ratio, 4),
             "distinct_ratio": round(distinct_ratio, 4),
             "mine_mins": round(mine_mins, 3),
+            "mine_cache_source": mine_cache_source,
             "train_mins": round(train_mins, 3),
             "gate_mins": round(gate_mins, 3),
             "total_mins": round(total_mins, 3),
             "gate": {
-                "batch_index": gen,
+                "batch_index": gen - 1,
                 "batch_size": len(gate_batch),
                 "parent_promo_pass1": parent_eval["pass@1"],
                 "cand_promo_pass1": cand_promo_res["pass@1"],
@@ -2410,7 +2703,11 @@ else:
             },
             "cand_select": {
                 "parent_pass1": round(parent_cand_select_pass1, 4),
+                "parent_select_pass1": round(parent_select_pass1, 4),
+                "parent_retention_pass1": round(parent_retention_pass1, 4),
                 "best_pass1": round(cand_select_best_pass1, 4),
+                "best_select_pass1": train_info.get("best_select_pass1"),
+                "best_retention_pass1": train_info.get("best_retention_pass1"),
                 "best_epoch_dir": train_info.get("best_epoch_dir"),
                 "selected_epoch": train_info.get("selected_epoch"),
                 "epoch_scores": train_info.get("epoch_scores", []),
@@ -2419,6 +2716,8 @@ else:
             },
             "promoted": promoted,
             "train_loss_history": train_info["loss_history"],
+            "train_task_loss_history": train_info.get("task_loss_history", []),
+            "train_drift_history": train_info.get("drift_history", []),
             "adapter_dir": cand_dir,
             "controller": {
                 "counts": dict(controller.counts),
@@ -2479,7 +2778,7 @@ else:
 print("\n================ TINYRSI RUN COMPLETE ================")
 print("ROOT:", ROOT)
 print(f"E0 anchor pass@1: {E0['anchor']['pass@1']:.3f} ({E0['anchor']['passed']}/{E0['anchor']['n']})")
-print(f"E0 promo batch0 pass@1: {E0['promo']['pass@1']:.3f} ({E0['promo']['passed']}/{E0['promo']['n']})")
+print(f"E0 cand_select pass@1: {E0['cand_select']['pass@1']:.3f} ({E0['cand_select']['passed']}/{E0['cand_select']['n']})")
 if os.path.exists(f"{ROOT}/logs/ledger.json"):
     with open(f"{ROOT}/logs/ledger.json") as f:
         _ledger = json.load(f)

@@ -5,10 +5,15 @@
 > [`proofs.md`](proofs.md) (P1–P6). v0 implements B2–B4 on MBPP; B1 (ARDIV) has a Tier 0
 > reference implementation under `src/tinyrsi/ardiv_compose/` and is the Phase 2 VMAC pilot target.
 >
-> Phase 1.5 status: diagnostic kernel completed (2-GPU sharding parity `[True, True, True, True]`,
-> GC-training peak reserved 8,361 MB < 15.64 GB T4); full v3 (`RUN_GENERATIONS=3`) pushed to Kaggle
-> (kernelId 154835226, v3) and awaiting terminal completion to confirm the first G1 promotion
-> (`ci_low > 0`). No RSI result is claimed until a completed run verifies G1–G5.
+> Phase 1.5 status: full v3 (`RUN_GENERATIONS=3`, kernelId 154835226) reached the 12 h Kaggle
+> session cap (`cancelAcknowledged`) during Gen 3 after Gen 2 completed. **No generation was
+> promoted** — both completed generations passed G3–G5 but failed G1 (`ci_low > 0`: Gen 1 `+0.0698`,
+> CI `[-0.0465, +0.186]` on N=43; Gen 2 `-0.0952` on N=42) and G2 (anchor 0.733 → 0.667 / 0.600).
+> No RSI result is claimed. Phase 1.5b remediation is implemented (on-policy greedy replay,
+> LR 5e-5 / wd 0.1 / `lam_base` drift penalty, retention-aware epoch selection, 170/85-task promo
+> batches without burning a batch on E0, non-thinking Stage C repair, k=4 only, mined-artifact
+> cache); a 1-generation Kaggle verification run is next. Phase 2 (VMAC) and Phase 3 (TTAC) stay
+> paused until G1–G5 pass.
 
 Throwing more RL rounds or prompt tricks at a single 3–4B checkpoint will not pass the
 three physical bottlenecks in [`README.md`](../README.md#the-three-hard-limits).
@@ -107,6 +112,8 @@ Operators (full library; v0 uses two compute arms):
 
 v0 arms: `FISHER_REPAIR_OLORA` ($k=4$) vs `DEEP_K8_REPAIR_OLORA` ($k=8$), updated by
 $\Delta R_{\mathrm{promo}}/\mathrm{GPU\text{-}min}$ minus a penalty on rejected candidates.
+(Phase 1.5b retires the $k=8$ arm after v3 Gen 2 spent ~6 h mining with worse anchor/promo
+outcomes; the bandit runs the single $k=4$ arm until a promotion is proven.)
 
 **Level 2 — Bounded harness synthesis.** Mutations of prompt templates, search params, and
 task-mutation rules as versioned JSON/AST. **Never** the evaluator or gate. A mutated harness

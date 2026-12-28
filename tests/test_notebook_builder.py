@@ -54,11 +54,19 @@ def _load_builder():
 def test_source_compiles_and_has_pinned_defaults():
     source = SRC.read_text(encoding="utf-8")
     compile(source, str(SRC), "exec")
-    assert "RUN_GENERATIONS = 3" in source
+    assert "RUN_GENERATIONS = 2" in source
     assert 'BASE_MODEL_ID = "Qwen/Qwen3-4B"' in source
     assert 'QUANT_TYPE = "nf4"' in source
     assert 'ATTENTION = "sdpa"' in source
     assert "DOUBLE_QUANT = True" in source
+    # Phase 1.5b drift-control defaults.
+    assert "LR = 5e-5" in source
+    assert "WEIGHT_DECAY = 0.1" in source
+    assert "LAM_BASE = 0.01" in source
+    assert "ON_POLICY_REPLAY_TARGET = 40" in source
+    assert "MAX_NEW_TOKENS_REPAIR = 768" in source
+    assert "TEMPERATURE_REPAIR = 0.4" in source
+    assert 'ACTIONS = ["FISHER_REPAIR_OLORA"]' in source
 
 
 def test_generated_notebook_is_valid_and_matches_builder():
@@ -287,6 +295,27 @@ def test_promo_batch_partition_is_disjoint_and_exhaustive():
     assert ns["_promo_batch_sizes"](563, 4) == [141, 141, 141, 140]
 
 
+def test_split_manifest_promo_batches_scale_to_generations():
+    # E0 no longer consumes a promo batch: 1 generation gets all 170 tasks,
+    # 2 generations get 85/85 (instead of 43/43/42/42 in v3).
+    _, tree = _source_tree()
+    ns = _exec_nodes(
+        [_function_node(tree, "_promo_batch_sizes"), _function_node(tree, "_split_manifest")],
+        {"RUN_GENERATIONS": 1, "_manifest_hash": lambda splits: "hash"},
+    )
+    splits = {
+        "dev_diag": [{} for _ in range(200)],
+        "promo_gate": [{} for _ in range(170)],
+        "sealed_final": [{} for _ in range(103)],
+    }
+    m1 = ns["_split_manifest"](splits, 42)
+    assert m1["promo_batches"] == 1 and m1["promo_batch_sizes"] == [170]
+    ns["RUN_GENERATIONS"] = 2
+    m2 = ns["_split_manifest"](splits, 42)
+    assert m2["promo_batches"] == 2 and m2["promo_batch_sizes"] == [85, 85]
+    assert m2["promo_total"] == 170 and sum(m2["promo_batch_sizes"]) == 170
+
+
 def test_cosine_schedule_warms_up_then_single_decay():
     _, tree = _source_tree()
     ns = _exec_nodes([_function_node(tree, "_cosine_lr_schedule")], {"math": math})
@@ -420,7 +449,12 @@ def test_training_enables_gradient_checkpointing_in_train_mode():
     assert get_i < train_i < loop_i
     assert 'gc_layers = [m for m in peft_model.modules() if getattr(m, "gradient_checkpointing", False)]' in source
     assert "if not gc_layers:" in source and "refusing to train" in source
-    assert "del out, task_loss, orth_loss, raw_loss, loss" in source
+    assert "del out, task_loss, orth_loss, base_drift, raw_loss, loss" in source
+    # Phase 1.5b: drift control + retention-aware epoch selection are wired in.
+    assert "weight_decay=weight_decay" in source
+    assert "lam_base * base_drift" in source
+    assert "lora_base_drift(peft_model)" in source
+    assert "retention_tasks" in source and "_epoch_selection_score" in source
     # All phases free both GPUs' cached blocks through the shared helper.
     assert "del base_model\nclear_cuda_cache()" in source
     assert "mining_models.clear()" in source and "clear_cuda_cache()" in source
@@ -452,10 +486,14 @@ def test_mine_asymmetric_frontier_unpacks_generate_batch_tuple_and_tracks_trunca
 
     def fake_generate_batch(model, prompts, max_new_tokens=512, temperature=0.7, top_p=0.9, enable_thinking=False):
         n = len(prompts)
+        if not enable_thinking and abs(temperature - 0.4) < 1e-9:
+            # Stage C: concise non-thinking repair.
+            assert max_new_tokens == 768
+            calls["stage_c"] = calls.get("stage_c", 0) + 1
+            return ["Diagnosis: off by one.\n```python\ngood_repair\n```"] * n, n * 20
         if not enable_thinking:
+            assert temperature == 0.0
             return ["bad_stage_a", "bad_stage_a2"][:n], n * 10
-        if temperature == 0.6:
-            return ["repair reasoning </think>\n```python\ngood_repair\n```"] * n, n * 20
         calls["stage_b"] += 1
         if calls["stage_b"] == 1:
             return [
@@ -492,9 +530,9 @@ def test_mine_asymmetric_frontier_unpacks_generate_batch_tuple_and_tracks_trunca
             "time": __import__("time"),
             "MAX_NEW_TOKENS_SOLVE": 512,
             "MAX_NEW_TOKENS_THINK": 2048,
-            "MAX_NEW_TOKENS_REPAIR": 640,
+            "MAX_NEW_TOKENS_REPAIR": 768,
             "TEMPERATURE_SOLVE": 0.7,
-            "TEMPERATURE_REPAIR": 0.6,
+            "TEMPERATURE_REPAIR": 0.4,
             "THINK_BATCH_SIZE": 4,
             "THINK_CONTINUATION_SUFFIX": "\n\nWait, I have enough analysis. Let me write the final solution now.\n</think>\n\n```python\n",
             "THINK_CONTINUATION_MAX_NEW_TOKENS": 512,
@@ -536,6 +574,212 @@ def test_mine_asymmetric_frontier_unpacks_generate_batch_tuple_and_tracks_trunca
     assert examples[1]["weight"] == pytest.approx(1.5)
     assert "good_solution" in examples[0]["completion"]
     assert "good_repair" in examples[1]["completion"]
+    assert calls.get("stage_c") == 1
+    assert info["fast_replay_examples"] == []
+
+
+def test_mine_captures_on_policy_greedy_replay_from_stage_a():
+    _, tree = _source_tree()
+    tasks = [
+        {"task_id": "Mbpp/10", "prompt": "problem 10", "entry_point": "f"},
+        {"task_id": "Mbpp/11", "prompt": "problem 11", "entry_point": "g"},
+    ]
+
+    def fake_extract(text, require_end_think=False):
+        if "</think>" in text:
+            text = text.split("</think>")[-1]
+        elif require_end_think:
+            return ""
+        if "```python" in text:
+            return text.split("```python")[-1].split("```")[0].strip()
+        return text.strip()
+
+    def fake_verify(code, task):
+        ok = "good" in code
+        return ok, "" if ok else "AssertionError: mismatch"
+
+    def fake_shard(models, prompts, batch_size, max_new_tokens, temperature, enable_thinking=False, raw_prompts=False):
+        if enable_thinking:
+            return ["thinking </think>```python\ngood_thinking\n```"] * len(prompts)
+        out = []
+        for p in prompts:
+            out.append("```python\ngood_greedy\n```" if "problem 10" in p else "bad_greedy")
+        return out
+
+    ns = _exec_nodes(
+        [_function_node(tree, "mine_asymmetric_frontier")],
+        {
+            "time": __import__("time"),
+            "MAX_NEW_TOKENS_SOLVE": 512,
+            "MAX_NEW_TOKENS_THINK": 2048,
+            "MAX_NEW_TOKENS_REPAIR": 768,
+            "TEMPERATURE_SOLVE": 0.7,
+            "TEMPERATURE_REPAIR": 0.4,
+            "THINK_BATCH_SIZE": 4,
+            "THINK_CONTINUATION_SUFFIX": "\n\nWait, I have enough analysis.\n</think>\n\n```python\n",
+            "THINK_CONTINUATION_MAX_NEW_TOKENS": 512,
+            "THINK_CONTINUATION_TEMPERATURE": 0.2,
+            "TARGET_TRAIN_EXAMPLES": 70,
+            "REPAIR_TEMPLATE": "{prompt}|{bad_code}|{error}",
+            "make_solve_prompt": lambda t: t["prompt"],
+            "_chat_template": lambda p, enable_thinking=False: f"<chat think={enable_thinking}>{p}",
+            "generate_prompts_sharded": fake_shard,
+            "extract_python_code": fake_extract,
+            "verify_evalplus": fake_verify,
+        },
+    )
+    examples, stats, _, info = ns["mine_asymmetric_frontier"]([object()], tasks, k_rollouts=1)
+
+    assert stats["fast_solved"] == 1 and stats["frontier"] == 1
+    replay = info["fast_replay_examples"]
+    assert len(replay) == 1
+    assert replay[0]["source"] == "on_policy_fast_replay"
+    assert replay[0]["task_id"] == "Mbpp/10"
+    assert replay[0]["prompt"] == "problem 10"
+    assert replay[0]["weight"] == pytest.approx(0.8)
+    assert "good_greedy" in replay[0]["completion"]
+    # The fast-solved task is never sent to Stage B (only task 11 is mined).
+    assert [e["source"] for e in examples] == ["think_amortized"]
+    assert examples[0]["prompt"] == "problem 11"
+
+
+def test_lora_base_drift_sums_squared_norms_of_ba():
+    _, tree = _source_tree()
+    torch = pytest.importorskip("torch")
+    ns = _exec_nodes([_function_node(tree, "lora_base_drift")], {"torch": torch, "DEVICE": "cpu"})
+    drift = ns["lora_base_drift"]
+
+    def param(values, requires_grad=True):
+        return torch.nn.Parameter(torch.tensor(values, dtype=torch.float32), requires_grad=requires_grad)
+
+    # r=2, d_in=4, d_out=3 (non-square, non-identity so the trace identity is exercised).
+    a_vals = [[1.0, 2.0, 0.0, -1.0], [0.0, 1.0, -1.0, 0.5]]
+    b_vals = [[2.0, -1.0], [0.0, 3.0], [1.0, 1.0]]
+    a_vals2 = [[1.0, 1.0, 0.0, 2.0], [1.0, 0.0, 0.0, 0.0]]
+    b_vals2 = [[1.0, 2.0], [0.0, -1.0], [2.0, 0.0]]
+    expected = float(
+        torch.sum((torch.tensor(b_vals) @ torch.tensor(a_vals)) ** 2)
+        + torch.sum((torch.tensor(b_vals2) @ torch.tensor(a_vals2)) ** 2)
+    )
+    params = [
+        ("base_model.model.layers.0.self_attn.q_proj.lora_A.default.weight", param(a_vals)),
+        ("base_model.model.layers.0.self_attn.q_proj.lora_B.default.weight", param(b_vals)),
+        ("base_model.model.layers.1.mlp.down_proj.lora_A.default.weight", param(a_vals2)),
+        ("base_model.model.layers.1.mlp.down_proj.lora_B.default.weight", param(b_vals2)),
+        ("base_model.model.layers.0.self_attn.k_proj.lora_A.default.weight", param([[1.0, 1.0]], requires_grad=False)),
+        ("base_model.model.layers.0.self_attn.k_proj.lora_B.default.weight", param([[5.0]], requires_grad=False)),
+    ]
+    model = SimpleNamespace(named_parameters=lambda: list(params))
+    value = drift(model)
+    assert value.item() == pytest.approx(expected)
+    # The penalty is differentiable and its gradient matches the materialized form.
+    value.backward()
+    got_grad = params[0][1].grad.clone()
+    a_t = torch.tensor(a_vals, requires_grad=True)
+    torch.sum((torch.tensor(b_vals) @ a_t) ** 2).backward()
+    assert torch.allclose(got_grad, a_t.grad, atol=1e-5)
+    empty = SimpleNamespace(named_parameters=lambda: [])
+    assert drift(empty).item() == 0.0
+
+
+def test_epoch_selection_score_penalizes_retention_drop():
+    _, tree = _source_tree()
+    ns = _exec_nodes([_function_node(tree, "_epoch_selection_score")], {})
+    score = ns["_epoch_selection_score"]
+    assert score(0.60) == pytest.approx(0.60)
+    assert score(0.60, 0.70, 0.70) == pytest.approx(0.60)
+    assert score(0.60, 0.65, 0.70) == pytest.approx(0.55)
+    assert score(0.60, 0.75, 0.70) == pytest.approx(0.60)
+    # A noisy +0.05 select gain with a -0.10 retention drop loses to parent.
+    assert score(0.55, 0.60, 0.70) < 0.50
+
+
+def test_assemble_training_batch_mixes_on_policy_replay_and_enforces_g4_g5():
+    import random
+
+    _, tree = _source_tree()
+    ns = _exec_nodes(
+        [_function_node(tree, "assemble_training_batch")],
+        {
+            "SEED": 42,
+            "REPLAY_FRACTION": 0.45,
+            "ON_POLICY_REPLAY_TARGET": 40,
+            "SYNTHETIC_CAP": 0.7,
+            "EXTERNAL_MIN": 0.3,
+            "math": math,
+            "random": random,
+        },
+    )
+    assemble = ns["assemble_training_batch"]
+    synth = [
+        {"prompt": f"s{i}", "completion": f"```python\ns{i}\n```", "weight": 1.0, "source": "think_amortized"}
+        for i in range(70)
+    ]
+    ext = [
+        {"prompt": f"e{i}", "completion": f"```python\ne{i}\n```", "weight": 0.8, "source": "external_anchor_replay"}
+        for i in range(200)
+    ]
+    onp = [
+        {"prompt": f"p{i}", "completion": f"```python\np{i}\n```", "weight": 0.8, "source": "on_policy_fast_replay"}
+        for i in range(129)
+    ]
+    train_set, mix = assemble(synth, ext, onp, gen=1)
+    assert mix["n_synth"] == 70
+    assert mix["n_on_policy_replay"] == 40
+    assert mix["n_external_replay"] == math.ceil(70 * 0.45)
+    assert mix["n_replay"] == mix["n_external_replay"] + 40
+    assert mix["synthetic_ratio"] <= 0.7 and mix["external_ratio"] >= 0.3
+    assert mix["human_external_ratio"] >= 0.2
+    assert len(train_set) == 70 + mix["n_replay"]
+    assert sum(1 for e in train_set if e["source"] == "on_policy_fast_replay") == 40
+    train_set2, _ = assemble(synth, ext, onp, gen=1)
+    assert [e["completion"] for e in train_set] == [e["completion"] for e in train_set2]
+    # Empty on-policy pool falls back to canonical external replay and still passes G4/G5.
+    _, mix3 = assemble(synth, ext, [], gen=1)
+    assert mix3["n_on_policy_replay"] == 0 and mix3["external_ratio"] >= 0.3
+    # On-policy replay counts toward the G5 replay share; human-canonical share
+    # is reported separately and can be zero when only on-policy replay exists.
+    _, mix4 = assemble(synth, [], onp, gen=1)
+    assert mix4["n_external_replay"] == 0 and mix4["external_ratio"] >= 0.3
+    assert mix4["human_external_ratio"] == 0.0
+    # An entirely empty replay pool cannot satisfy G5 (synthetic-only fails G4).
+    with pytest.raises(RuntimeError, match="G4/G5"):
+        assemble(synth, [], [], gen=1)
+
+
+def test_mine_cache_roundtrip_and_validation(tmp_path):
+    import os
+
+    _, tree = _source_tree()
+    ns = _exec_nodes(
+        [
+            _function_node(tree, "_json_pack"),
+            _function_node(tree, "json_object_hook"),
+            _function_node(tree, "save_mine_cache"),
+            _function_node(tree, "load_mine_cache"),
+        ],
+        {"json": json, "os": os},
+    )
+    synth = [{"prompt": "p", "completion": "c", "weight": 1.0, "source": "think_amortized"}]
+    replay = [
+        {"prompt": "q", "completion": "d", "weight": 0.8, "source": "on_policy_fast_replay", "task_id": "Mbpp/1"}
+    ]
+    stats = {"fast_solved": 1, "frontier": 1}
+    path = ns["save_mine_cache"](
+        str(tmp_path / "cache"), 1, synth, replay, stats, 12.5, {"n_models": 2}, 4, "sha"
+    )
+    loaded = ns["load_mine_cache"]([str(tmp_path / "cache")], 1, 4, "sha")
+    assert loaded is not None
+    assert loaded["synth_examples"] == synth
+    assert loaded["fast_replay_examples"] == replay
+    assert loaded["stats"] == stats
+    assert loaded["mine_mins"] == 0.0
+    assert loaded["mining_info"] == {"n_models": 2}
+    assert loaded["source_path"] == path
+    # Mismatched k or manifest is rejected.
+    assert ns["load_mine_cache"]([str(tmp_path / "cache")], 1, 8, "sha") is None
+    assert ns["load_mine_cache"]([str(tmp_path / "cache")], 1, 4, "other") is None
+    assert ns["load_mine_cache"]([str(tmp_path / "missing")], 1, 4, "sha") is None
 
 
 def test_think_truncation_rescue_uses_budget_forcing_continuation():
@@ -584,9 +828,9 @@ def test_think_truncation_rescue_uses_budget_forcing_continuation():
             "time": __import__("time"),
             "MAX_NEW_TOKENS_SOLVE": 512,
             "MAX_NEW_TOKENS_THINK": 2048,
-            "MAX_NEW_TOKENS_REPAIR": 640,
+            "MAX_NEW_TOKENS_REPAIR": 768,
             "TEMPERATURE_SOLVE": 0.7,
-            "TEMPERATURE_REPAIR": 0.6,
+            "TEMPERATURE_REPAIR": 0.4,
             "THINK_BATCH_SIZE": 4,
             "THINK_CONTINUATION_SUFFIX": suffix,
             "THINK_CONTINUATION_MAX_NEW_TOKENS": max_new,

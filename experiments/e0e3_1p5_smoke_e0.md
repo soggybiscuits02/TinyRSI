@@ -306,18 +306,62 @@ Measured greedy throughput on v10 Kaggle T4: `3.12 s/task` overall (`540.5/170` 
        records the max training `peak_cuda_allocated_mb` / `peak_cuda_reserved_mb` in
        `train_info` (`logs/gen*_train_info.json`).
     Tests: **41/41 passing**; notebook rebuilt (9 cells).
-- **Outcome:** pending. Claim an RSI gain only if ≥1 generation is promoted with G1
-  `ci_low > 0` and G2–G5 pass; record `logs/ledger.json`, `logs/run_summary.json`,
-  `logs/sealed_audit.json`, and per-gen gate details when complete.
+- **v3 outcome (terminal `cancelAcknowledged` — hit Kaggle 12 h session cap during Gen 3):**
+  **No generation promoted; no RSI claim.** Gen 1 and Gen 2 both completed and wrote
+  `logs/ledger.json`, `logs/gen*_train_info.json`, and gate detail JSONs; Gen 3 did not finish,
+  so `logs/run_summary.json` and `logs/sealed_audit.json` were not produced.
+  - **VRAM (v3 GC fix confirmed):** training peak reserved **6,226.4 MB** (Gen 1, 5,810.3 MB
+    allocated) and **5,196.7 MB** (Gen 2, 5,006.1 MB allocated) — far below the 15.64 GB T4 limit.
+  - **E0:** anchor `0.733 (22/30)`; E0 promo batch0 `0.698 (30/43)`.
+  - **Gen 1** (`FISHER_REPAIR_OLORA`, k=4): fast_solved `129/200`; frontier `36`; unsolved `35`;
+    Stage C repaired `0/35` (35/35 truncated); Stage B `truncated_think=119/188`, rescue
+    `119 attempts → 119 codes → 20 wins`; mining `198.6 min`, training `17.2 min`, gate `8.3 min`.
+    Training batch `n_synth=36, n_replay=17` (`0.679/0.321/1.000`); loss `0.443 → 0.182 → 0.126`
+    over 3 epochs; `cand_select` `0.533 → 0.567` (+2/60, selected epoch 2).
+    Gate batch0 N=43: parent `31/43 (0.721)` → candidate `34/43 (0.791)`, delta `+0.0698`,
+    95% CI `[-0.0465, +0.1860]`; anchor `0.733 → 0.667`. **G1 fail, G2 fail, G3–G5 pass.**
+  - **Gen 2** (`DEEP_K8_REPAIR_OLORA`, k=8): fast_solved `129/200`; frontier `35`; unsolved `36`;
+    Stage C repaired `0/36` (36/36 truncated); Stage B `truncated_think=250/364`, rescue
+    `250 attempts → 250 codes → 21 wins`; mining `359.9 min` (~6 h), training `19.0 min`,
+    gate `8.4 min`. Training batch `n_synth=35, n_replay=16` (`0.686/0.314/1.000`); loss
+    `0.660 → 0.262 → 0.188`; `cand_select` `0.533 → 0.550` (+1/60, selected epoch 1).
+    Gate batch1 N=42: parent `32/42 (0.762)` → candidate `28/42 (0.667)`, delta `-0.0952`,
+    95% CI `[-0.2143, 0.0]`; anchor `0.733 → 0.600`. **G1 fail, G2 fail, G3–G5 pass.**
+  - **Four root-cause diagnostics:**
+    1. `lam_orth` was identically 0 in Gen 1 (`archive_dirs == []`); anchor forgetting came from
+       overfitting ~52 examples at LR 1.5e-4 / wd 0.01 with only human-canonical replay (style
+       mismatch vs. the model's own greedy distribution).
+    2. Slicing 170 promo tasks across E0 + 3 generations re-created N≈43 batches (even smaller
+       than Phase 1's N=51), so a +7.0% delta still had `ci_low = -0.0465`.
+    3. Stage C had 100% truncation (71/71 across both gens) because it used `enable_thinking=True`;
+       Option B rescue only ran on Stage B (Stage C's 71 truncations were never rescued). k=8
+       doubled mining time (~6 h in Gen 2) with no improvement.
+    4. `cand_select` +1–2 tasks on N=60 was within epoch-max noise.
+
+## Phase 1.5b remediation (implemented; 1-gen Kaggle verification pending)
+
+Fixes applied to `notebooks/kaggle_v0_bootstrap.py` (notebook rebuilt, **83/83 tests passing**):
+
+| Fix | Change |
+|---|---|
+| **1 — G2 drift control** | Stage A captures verified greedy solutions as `on_policy_fast_replay`; `assemble_training_batch` mixes synthetic + canonical external (`max(3, ceil(0.45*n_synth))`) + up to 40 on-policy replay (G4/G5 enforced; `human_external_ratio` reported). Training: `LR=5e-5`, `WEIGHT_DECAY=0.1`, `LAM_BASE=0.01` with `lora_base_drift(peft_model) = Σ tr((BᵀB)(AAᵀ))` (equals `Σ‖BA‖²_F`, O(r²) memory). `cand_select` split 40 select / 20 retention; epoch selection maximizes `select_pass@1 − max(0, parent_retention − retention)`. |
+| **2 — G1 power** | E0 evaluates anchor + cand_select only (never consumes a promo batch). `promo_gate` is partitioned into `max(1, RUN_GENERATIONS)` batches: default `RUN_GENERATIONS=2` → 85/85; 1-gen verification → one 170-task batch. Gate batch index is `gen-1`. |
+| **3 — Stage C repair** | `enable_thinking=False`, `MAX_NEW_TOKENS_REPAIR=768`, `TEMPERATURE_REPAIR=0.4`; `ACTIONS=["FISHER_REPAIR_OLORA"]` (k=4 only, k=8 retired). |
+| **4 — Mine cache** | `save_mine_cache`/`load_mine_cache` → `{ROOT}/cache/mined_gen{gen}.jsonl` + `.meta.json` (synth + on-policy replay + stats), validated by `k_rollouts` and manifest SHA; `/kaggle/input/tinyrsi-mine-cache` fallback; `TINYRSI_REUSE_MINE_CACHE=0` disables. |
+
+**Verification protocol:** launch a 1-generation run (`RUN_GENERATIONS=1`,
+`RUN_CANONICAL_SELF_TEST=False`) on kernel `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b`
+(one 170-task promo batch, k=4 only) and confirm before any multi-generation scaling:
+Stage C repaired > 0, G2 anchor non-regression passes, G1 `ci_low > 0`, peak VRAM within budget.
 
 ## Next Action
 
 | Result | Next Step |
 |---|---|
-| Full-run v2 ended `error` (OOM at first training backward; 61% thinking truncation; 19 frontier tasks; parent cand_select 0.533) | v3 fixes implemented; validate gradient checkpointing + 2-GPU sharded generation on Kaggle diagnostic, then relaunch full 3-gen run and download `ledger.json`/`run_summary.json`/`sealed_audit.json` |
-| Full-run v1 errored at Stage A | Fixed `generate_batch` tuple-unpack in all mining stages (`af37e47`); relaunched as v2 with truncation counters and regression test |
-| v10 complete: canonical oracle 563/563; taxonomy clean; E0 0.712/0.733 above band but 49 promo failures remain | Done: 3-gen run launched (kernel `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b`) |
-| 3-gen: any generation promotes with G1 `ci_low > 0` and G2–G5 pass | Record ledger/run_summary/sealed_audit; Phase 1.5 exit achieved; proceed toward Phase 2 |
-| 3-gen: no generation passes G1 | Document result honestly (do not claim RSI gain); inspect per-gen `mine_mins`/`train_mins`, `truncated_think` rate, and `gate` fields |
+| Full-run v3 terminal (`cancelAcknowledged`, 12 h cap after Gen 2): both gens failed G1/G2; Stage C 0/71; VRAM fixed (peak reserved 6,226 MB) | Phase 1.5b fixes implemented (83/83 tests); launch 1-gen Kaggle verification (`RUN_GENERATIONS=1`, one 170-task promo batch) and inspect `ledger.json` / `gen1_train_info.json` |
+| Phase 1.5b 1-gen: Stage C > 0%, G2 passes, G1 `ci_low > 0` | Record artifacts; scale to multi-generation (`RUN_GENERATIONS=2`, 85/85 batches); Phase 1.5 exit only after promotion with all G1–G5 |
+| Phase 1.5b 1-gen: G1 or G2 still fails | Use `cache/mined_gen1.jsonl` to sweep O-LoRA hyperparameters (lr, lam_base, replay mix) in ~20–30 min/run; do not launch multi-gen or Phase 2 |
+| Phase 2/3 | Paused until first proven promotion (G1 `ci_low > 0` + G2–G5) |
+| Full-run v2 ended `error` (OOM at first training backward; 61% thinking truncation; 19 frontier tasks; parent cand_select 0.533) | Resolved: GC `.train()` + sharding + per-task timeouts + Option B rescue (v3 ran to session cap with 6.2 GB peak reserved) |
+| v10 complete: canonical oracle 563/563; taxonomy clean; E0 0.712/0.733 above band | Done; seeded v3 and Phase 1.5b runs |
 | Kernel hits 12 h or errors mid-run | Download output artifacts; restore per-gen checkpoints and resume remaining generations or re-scope |
-| v10: canonical oracle <563/563 or harness exception | Pull full output with `tools/kaggle/kaggle-api.mjs output`; fix fail-closed and re-run smoke |
