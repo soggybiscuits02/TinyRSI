@@ -59,14 +59,11 @@ the Bernoulli Fisher information w.r.t. the natural parameter $`\eta = \mathrm{l
 the reward variance, while w.r.t. the mean parameter $`p`$ it is $`1/(p(1-p))`$:
 
 $$
-\mathcal{I}(\eta) = \operatorname{Var}(r) = p(x)\,(1-p(x)),
+\mathcal{I}(\eta) = \text{Var}(r) = p(x)\,(1-p(x)),
 \qquad \mathcal{I}(p)=\frac{1}{p(1-p)},
 \qquad \max_{p} \mathcal{I}(\eta) = \tfrac14 \ \text{at}\ p=\tfrac12.
 $$
-
-For a REINFORCE score-function estimator with score $g$ and constant baseline $b$,
-$\operatorname{Var}((r-b)g\mid x)=p(1-p)\|g\|^2$: the natural-parameter Fisher information
-(reward variance) governs gradient SNR.
+For a REINFORCE score-function estimator with score $`g`$ and constant baseline $`b`$, $`\text{Var}((r-b)g\mid x) = p(1-p)\|g\|^2`$: the natural-parameter Fisher information (reward variance) governs gradient SNR.
 
 Tasks with $p\approx 1$ (mastered) or $p\approx 0$ (impossible) carry ~zero gradient signal.
 With $K$ rollouts, $\hat p(x) = \frac1K\sum_k r_k(x)$, and utility:
