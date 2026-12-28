@@ -354,6 +354,10 @@ Fixes applied to `notebooks/kaggle_v0_bootstrap.py` (notebook rebuilt, **83/83 t
 (one 170-task promo batch, k=4 only) and confirm before any multi-generation scaling:
 Stage C repaired > 0, G2 anchor non-regression passes, G1 `ci_low > 0`, peak VRAM within budget.
 
+**Launched 2026-12-28:** kernel `arshmicrosoft/tinyrsi-v0-phase-1-5-e0-e3-qwen3-4b` **version 4**
+(kernelId 154835226), built from commit `a59e2de` with `RUN_GENERATIONS=1`,
+`RUN_CANONICAL_SELF_TEST=False` (single 170-task promo batch). Outcome pending terminal status.
+
 ## Next Action
 
 | Result | Next Step |
